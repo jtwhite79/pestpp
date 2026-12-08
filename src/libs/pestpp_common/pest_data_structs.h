@@ -213,10 +213,10 @@ struct OptionSpec;  // one option's metadata + accessors, defined in pest_option
 
 class PestppOptions {
 public:
-	enum SVD_PACK { EIGEN, PROPACK, REDSVD };
+	enum SVD_PACK { EIGEN, PROPACK, REDSVD, BDCSVD };
 	enum MAT_INV { Q12J, JTQJ };
 	enum class ToolType { GLM, IES, DA, MOU, SQP, OPT, SWEEP, GSA };
-	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP };
+	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP, JACOBI };
 	enum ARG_STATUS {ARG_ACCEPTED, ARG_DUPLICATE, ARG_NOTFOUND, ARG_INVALID};
 	PestppOptions() { use_da_args=false; }
 
@@ -317,6 +317,8 @@ public:
 	void set_glm_irls_eps(double _eps) { glm_irls_eps = _eps; }
 	int get_glm_irls_start_iter() const { return glm_irls_start_iter; }
 	void set_glm_irls_start_iter(int _iter) { glm_irls_start_iter = _iter; }
+	int get_glm_irls_max_dev() const { return glm_irls_max_dev; }
+	void set_glm_irls_max_dev(int _n) { glm_irls_max_dev = _n; }
     bool get_glm_iter_mc() const { return glm_iter_mc; }
     void set_glm_iter_mc(bool _flag) { glm_iter_mc = _flag; }
     bool get_glm_debug_high_2nd_iter_phi() const {return glm_debug_high_2nd_iter_phi;}
@@ -325,6 +327,8 @@ public:
 	void set_glm_hp_lambdas(bool _flag) {glm_hp_lambdas = _flag;}
 	bool get_glm_panther_lambdas() const {return glm_panther_lambdas;}
 	void set_glm_panther_lambdas(bool _flag) {glm_panther_lambdas = _flag;}
+	bool get_glm_scale_frozen_at_base() const {return glm_scale_frozen_at_base;}
+	void set_glm_scale_frozen_at_base(bool _flag) {glm_scale_frozen_at_base = _flag;}
 	
 
 
@@ -698,16 +702,16 @@ public:
     void set_ies_enif_graph(string _s) { ies_enif_graph = _s; }
     double get_ies_enif_h_lasso() const { return ies_enif_h_lasso; }
     void set_ies_enif_h_lasso(double _f) { ies_enif_h_lasso = _f; }
-    int get_ies_enif_h_cv_folds() const { return ies_enif_h_cv_folds; }
-    void set_ies_enif_h_cv_folds(int _n) { ies_enif_h_cv_folds = _n; }
     double get_ies_enif_shrink() const { return ies_enif_shrink; }
     void set_ies_enif_shrink(double _f) { ies_enif_shrink = _f; }
-    string get_ies_enif_order() const { return ies_enif_order; }
-    void set_ies_enif_order(string _s) { ies_enif_order = _s; }
+    bool get_ies_enif_current_prec() const { return ies_enif_current_prec; }
+    void set_ies_enif_current_prec(bool _f) { ies_enif_current_prec = _f; }
+    string get_ies_enif_prec_file() const { return ies_enif_prec_file; }
+    void set_ies_enif_prec_file(string _s) { ies_enif_prec_file = _s; }
+    bool get_ies_localizer_combine_common() const { return ies_localizer_combine_common; }
+    void set_ies_localizer_combine_common(bool _f) { ies_localizer_combine_common = _f; }
     bool get_ies_enif_save_h() const { return ies_enif_save_h; }
     void set_ies_enif_save_h(bool _f) { ies_enif_save_h = _f; }
-    bool get_ies_use_prior_prec() const { return ies_use_prior_prec; }
-    void set_ies_use_prior_prec(bool _flag) { ies_use_prior_prec = _flag; }
     double get_ies_multimodal_alpha() const { return ies_multimodal_alpha; }
     void set_ies_multimodal_alpha(double _flag) { ies_multimodal_alpha = _flag; }
     double get_ies_multimodal_weight_exponent() const { return ies_multimodal_weight_exponent; }
@@ -722,6 +726,14 @@ public:
     vector<double> get_ies_reinflate_factor() const {return ies_reinflate_factor;}
     void set_ies_reinflate_solver(vector<string> solvers)  { ies_reinflate_solver = solvers;}
     vector<string> get_ies_reinflate_solver() const {return ies_reinflate_solver;}
+    void set_ies_reinflate_multimodal_alpha(vector<double> alphas)  { ies_reinflate_multimodal_alpha = alphas;}
+    vector<double> get_ies_reinflate_multimodal_alpha() const {return ies_reinflate_multimodal_alpha;}
+    void set_ies_reinflate_structnoise_frac(vector<double> fracs)  { ies_reinflate_structnoise_frac = fracs;}
+    vector<double> get_ies_reinflate_structnoise_frac() const {return ies_reinflate_structnoise_frac;}
+    void set_ies_structnoise_deweight(bool _flag) { ies_structnoise_deweight = _flag; }
+    bool get_ies_structnoise_deweight() const { return ies_structnoise_deweight; }
+    void set_ies_structnoise_em(bool _flag) { ies_structnoise_em = _flag; }
+    bool get_ies_structnoise_em() const { return ies_structnoise_em; }
     void set_ies_aal_indicator_pars(vector<string> pars)  { ies_aal_indicator_pars = pars;}
     vector<string> get_ies_aal_indicator_pars() const {return ies_aal_indicator_pars;}
     void set_ies_run_realname(string name) {ies_run_realname = name;}
@@ -891,13 +903,17 @@ private:
 	bool glm_debug_real_fail;
 	bool glm_accept_mc_phi;
 	//irls (l1) reweighting of the regularization prior info: eps > 0 turns it on and is the
-	//residual floor, start_iter is the first iteration whose end gets reweighted
+	//residual floor, start_iter is the first iteration whose end gets reweighted.  max_dev >= 0
+	//solves for the floor each reweight so at most that many equations sit above it, with eps
+	//as the minimum floor
 	double glm_irls_eps;
 	int glm_irls_start_iter;
+	int glm_irls_max_dev;
 	bool glm_iter_mc;
 	bool glm_debug_high_2nd_iter_phi;
 	bool glm_hp_lambdas;
 	bool glm_panther_lambdas;
+	bool glm_scale_frozen_at_base;
 
 	vector<double> base_lambda_vec;
 	vector<double> lambda_scale_vec;
@@ -1103,11 +1119,18 @@ private:
 	bool ies_enif_resid_inflate;
 	string ies_enif_graph;
 	double ies_enif_h_lasso;
-	int ies_enif_h_cv_folds;
 	double ies_enif_shrink;
-	string ies_enif_order;
+	//hessian built from the CURRENT ensemble (precision re-estimated on the graph each
+	//iteration, or the ensemble covariance in place of parcov) instead of the prior.  only
+	//meaningful with ies_use_approx, where the prior enters the step through the hessian alone
+	bool ies_enif_current_prec;
+	//a sparse prior precision read from file (values, not just the pattern) in place of
+	//one estimated from the prior ensemble; the file is also the graph
+	string ies_enif_prec_file;
+	//merge localizer columns (or rows) with the same nonzero pattern into one local solve,
+	//the way a parameter group column already is one
+	bool ies_localizer_combine_common;
 	bool ies_enif_save_h;
-	bool ies_use_prior_prec;
 	double ies_multimodal_alpha;
 	double ies_multimodal_weight_exponent;
 	double ies_multimodal_phi_weight;
@@ -1117,6 +1140,10 @@ private:
 	vector<int> ies_n_iter_reinflate;
     vector<double> ies_reinflate_factor;
     vector<string> ies_reinflate_solver;
+    vector<double> ies_reinflate_multimodal_alpha;
+    vector<double> ies_reinflate_structnoise_frac;
+    bool ies_structnoise_deweight;
+    bool ies_structnoise_em;
     bool ies_updatebyreals;
     vector<string> ies_aal_indicator_pars;
     string ies_run_realname;

@@ -180,6 +180,11 @@ void SVDSolver::set_svd_package(PestppOptions::SVD_PACK _svd_pack)
 		delete svd_package;
 		svd_package = new SVD_EIGEN;
 	}
+	else if (_svd_pack == PestppOptions::BDCSVD)
+	{
+		delete svd_package;
+		svd_package = new SVD_EIGEN(1000000, 1.0e-7, true);
+	}
 	else if (_svd_pack == PestppOptions::REDSVD)
 	{
 		delete svd_package;
@@ -466,6 +471,35 @@ VectorXd SVDSolver::calc_residual_corrections(const Jacobian &jacobian, const Pa
 }
 
 
+Eigen::VectorXd SVDSolver::jacobi_scaling(const Eigen::VectorXd& jtqj_diag, const Eigen::VectorXd& rel_sen,
+	double rel_sen_thresh, double ref_quantile, int& num_frozen)
+{
+	if (rel_sen.size() != jtqj_diag.size())
+		throw runtime_error("SVDSolver::jacobi_scaling(): diag and relative sensitivity vectors differ in length");
+	vector<double> pos_rel_sen;
+	for (int i = 0; i < rel_sen.size(); i++)
+		if ((rel_sen(i) > 0.0) && (jtqj_diag(i) > 0.0))
+			pos_rel_sen.push_back(rel_sen(i));
+	double ref_rel_sen = 0.0;
+	if (!pos_rel_sen.empty())
+	{
+		size_t k = (size_t)(ref_quantile * (pos_rel_sen.size() - 1));
+		nth_element(pos_rel_sen.begin(), pos_rel_sen.begin() + k, pos_rel_sen.end());
+		ref_rel_sen = pos_rel_sen[k];
+	}
+	Eigen::VectorXd S_diag = Eigen::VectorXd::Zero(jtqj_diag.size());
+	num_frozen = 0;
+	for (int i = 0; i < jtqj_diag.size(); i++)
+	{
+		if ((jtqj_diag(i) > 0.0) && (rel_sen(i) >= rel_sen_thresh * ref_rel_sen))
+			S_diag(i) = 1.0 / sqrt(jtqj_diag(i));
+		else
+			num_frozen++;
+	}
+	return S_diag;
+}
+
+
 void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSqrtMatrix &Q_sqrt, const DynamicRegularization &regul,
 	const Eigen::VectorXd &Residuals, const vector<string> &obs_name_vec,
 	const Parameters &base_active_ctl_pars, const Parameters &prev_frozen_active_ctl_pars,
@@ -504,24 +538,70 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 	Eigen::VectorXd upgrade_vec;
 	stringstream info_str;
 	//PestppOptions::GLMNormalForm mar_mat = pest_scenario.get_pestpp_options().get_glm_normal_form();
-	if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::DIAG)
+	if ((pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::DIAG) ||
+		(pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI))
 	{
 		
 		Eigen::SparseMatrix<double> S;
-		// S only depends on JtQJ, so reuse it across lambdas with the same frozen pars
-		if (lambda_solve_cache.active && lambda_solve_cache.par_names == numeric_par_names)
+		VectorXd S_diag;
+		// S only depends on JtQJ (and the base pars for JACOBI), so reuse it across lambdas with the same frozen pars
+		bool reuse_S = lambda_solve_cache.active && lambda_solve_cache.par_names == numeric_par_names;
+		if (reuse_S)
 		{
 			performance_log->log_event("reusing JtQJ scaling matrix from previous lambda");
 			S = lambda_solve_cache.S;
 		}
-		else
+		else if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::DIAG)
+		//Compute Scaling Matrix Sii
 		{
-			//Compute Scaling Matrix Sii
 			performance_log->log_event("commencing to scale JtQJ matrix- first SVD...");
 			svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc, 0.0);
 			VectorXd Sigma_inv_sqrt = Sigma.array().inverse().sqrt();
 			S = Vt.transpose() * Sigma_inv_sqrt.asDiagonal() * U.transpose();
-			VectorXd S_diag = S.diagonal();
+			S_diag = S.diagonal();
+		}
+		else
+		{
+			//Jacobi column scaling: S = diag(1/sqrt(diag(JtQJ))) computed directly.  parameters with
+			//a zero diagonal are held fixed (S = 0): a zero-sensitivity column carries no gradient, and
+			//leaving it in the solve with S = 1 let it drift at round-off (4e-7 on the ten-par fixture).
+			//parameters whose relative sensitivity is negligible this iteration are held fixed too,
+			//otherwise their huge S produces steps that overflow on back-transformation.  relative
+			//sensitivity is diag(JtQJ)_i * p_i^2 for untransformed pars and diag(JtQJ)_i for log pars
+			//(already unitless), so parameters that are only small in absolute terms because of their
+			//units are kept.  the threshold is relative to the 90th percentile of the nonzero relative
+			//sensitivities, not the maximum: a few dominant parameters can exceed the rest by orders of
+			//magnitude and would otherwise freeze most of a large parameter set.
+			performance_log->log_event("computing Jacobi scaling directly from diag(JtQJ)");
+			VectorXd jtqj_diag = JtQJ.diagonal();
+			const double rel_sen_thresh = 1.0e-6;
+			const double rel_sen_ref_quantile = 0.9;
+			const ParameterInfo &pi = pest_scenario.get_ctl_parameter_info();
+			VectorXd rel_sen(jtqj_diag.size());
+			for (int i = 0; i < jtqj_diag.size(); i++)
+			{
+				double w = 1.0;
+				const ParameterRec *prec = pi.get_parameter_rec_ptr(numeric_par_names[i]);
+				if ((prec != nullptr) && (prec->tranform_type != ParameterRec::TRAN_TYPE::LOG))
+				{
+					double p = abs(pars_nf.get_rec(numeric_par_names[i]));
+					if (p > 0.0)
+						w = p * p;
+				}
+				rel_sen(i) = jtqj_diag(i) * w;
+			}
+			int num_frozen = 0;
+			S_diag = jacobi_scaling(jtqj_diag, rel_sen, rel_sen_thresh, rel_sen_ref_quantile, num_frozen);
+			if (num_frozen > 0)
+			{
+				stringstream ss;
+				ss << "JACOBI: " << num_frozen << " parameters with zero or negligible relative sensitivity (below " << rel_sen_thresh
+					<< " x its 90th percentile) held fixed for this upgrade";
+				performance_log->log_event(ss.str());
+			}
+		}
+		if (!reuse_S)
+		{
 			MatrixXd S_tmp = S_diag.asDiagonal();
 			S = S_tmp.sparseView();
 			if (lambda_solve_cache.active)
@@ -537,10 +617,20 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		performance_log->log_event("JS");
 		
 		Eigen::SparseMatrix<double> JS = jac * S;
-		performance_log->log_event("S * JtQJ * S + lambda * S * S");
-		
 		// S is diagonal, so (JS)tQ(JS) = S(JtQJ)S, which avoids another product with the full jacobian
-		JtQJ = S * JtQJ * S + lambda * S * S;
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI)
+		{
+			//scaled Marquardt: the scaled matrix has a unit diagonal, so damp it with lambda * I.
+			performance_log->log_event("S * JtQJ * S + lambda * I");
+			Eigen::SparseMatrix<double> I(JS.cols(), JS.cols());
+			I.setIdentity();
+			JtQJ = S * JtQJ * S + lambda * I;
+		}
+		else
+		{
+			performance_log->log_event("S * JtQJ * S + lambda * S * S");
+			JtQJ = S * JtQJ * S + lambda * S * S;
+		}
 		
 		info_str.str("");
 		info_str << "S info: " << "rows = " << S.rows() << ": cols = " << S.cols() << ": size = " << S.size() << ": nonzeros = " << S.nonZeros();
@@ -566,6 +656,29 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		performance_log->log_event(info_str.str());
 		
 		upgrade_vec = S * (Vt.transpose() * (Sigma_inv.asDiagonal() * (U.transpose() * (JS.transpose()* (q_mat  * (corrected_residuals))))));
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI)
+		{
+			//weakly sensitive log-transformed pars can get scaled steps of hundreds of decades, which
+			//overflow when back-transformed before the change limits are applied. shrink the whole
+			//vector (direction preserved) so no log par moves more than max_log_step decades; the
+			//usual change limits then act as for the other normal forms.
+			const double max_log_step = 10.0;
+			const ParameterInfo &pi = pest_scenario.get_ctl_parameter_info();
+			double max_abs_log_step = 0.0;
+			for (int i = 0; i < upgrade_vec.size(); i++)
+			{
+				const ParameterRec *prec = pi.get_parameter_rec_ptr(numeric_par_names[i]);
+				if ((prec != nullptr) && (prec->tranform_type == ParameterRec::TRAN_TYPE::LOG))
+					max_abs_log_step = max(max_abs_log_step, abs(upgrade_vec(i)));
+			}
+			if (max_abs_log_step > max_log_step)
+			{
+				stringstream ss;
+				ss << "JACOBI: largest log-parameter step " << max_abs_log_step << " decades, scaling upgrade vector by " << max_log_step / max_abs_log_step;
+				performance_log->log_event(ss.str());
+				upgrade_vec *= max_log_step / max_abs_log_step;
+			}
+		}
 		
 	}
 	else if ((pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT) ||
@@ -1723,6 +1836,23 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                         scaled_active_ctl_pars.insert(frozen_par_name, frozen_val);
                     }
                 }
+
+                // the run's frozen set is applied to the run's parameters when its results are read back,
+                // so it must hold what was actually run. by default that's this lambda's frozen set.
+                // with glm_scale_frozen_at_base the frozen pars are put back at their base values instead
+                // (for every scale), so only the unfrozen pars move in the scaled runs
+                Parameters scaled_frozen_active_ctl_pars = lam_frozen_active_ctl_pars;
+                if (pest_scenario.get_pestpp_options().get_glm_scale_frozen_at_base())
+                {
+                    for (const auto& frozen_par_name : frozen_par_names)
+                    {
+                        if (scaled_active_ctl_pars.find(frozen_par_name) == scaled_active_ctl_pars.end())
+                            continue;
+                        double base_val = base_run_active_ctl_par.get_rec(frozen_par_name);
+                        scaled_active_ctl_pars.update_rec(frozen_par_name, base_val);
+                        scaled_frozen_active_ctl_pars.update_rec(frozen_par_name, base_val);
+                    }
+                }
                 // --------------------------------------------------
 
                 scaled_pars = par_transform.active_ctl2model_cp(scaled_active_ctl_pars);
@@ -1740,7 +1870,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 num_lamb_runs++;
                 fout_rec << "   ...calculating scaled lambda vector-scale factor: " << i_lambda << ", " << i_scale << endl;
                 
-                save_frozen_pars(fout_frz, lam_frozen_active_ctl_pars, run_id);
+                save_frozen_pars(fout_frz, scaled_frozen_active_ctl_pars, run_id);
             }
 
 			////Try to extend the previous upgrade vector
@@ -1846,7 +1976,10 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			double magnitude = Transformable::l2_norm(base_run_active_ctl_par_tmp, tmp_pars);
 			streamsize n_prec = os.precision(2);
 			os << "    Lambda = ";
-			os << setiosflags(ios::fixed) << setw(8) << i_lambda;
+			// general format with 6 significant digits: fixed with 2 decimals wrote every
+			// lambda below 0.005 as 0.00
+			os.unsetf(ios_base::floatfield);
+			os << std::setprecision(6) << setw(8) << i_lambda << std::setprecision(2);
 			os << "; Type: " << setw(12) << lambda_type;
 			os << "; length = " << std::scientific << magnitude;
 			os << setiosflags(ios::fixed);
@@ -1869,7 +2002,8 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 		{
 			streamsize n_prec = os.precision(2);
 			os << "      Marquardt Lambda = ";
-			os << setiosflags(ios::fixed) << setw(4) << i_lambda;
+			os.unsetf(ios_base::floatfield);
+			os << std::setprecision(6) << setw(4) << i_lambda;
 			os << "; length = " << "NA";
 			os.precision(n_prec);
 			os.unsetf(ios_base::floatfield); // reset all flags to default
@@ -2264,18 +2398,26 @@ void SVDSolver::irls_reweight(ostream &os, const ModelRun &run, int global_iter_
 	if (global_iter_num < pest_scenario.get_pestpp_options().get_glm_irls_start_iter())
 		return;
 	PhiComponets phi_before = obj_func->get_phi_comp(run.get_obs(), run.get_ctl_pars(), *regul_scheme_ptr);
-	PriorInformation::IrlsStats stats = pest_scenario.get_prior_info_ptr()->irls_reweight(run.get_ctl_pars(), eps, irls_w0);
+	int max_dev = pest_scenario.get_pestpp_options().get_glm_irls_max_dev();
+	PriorInformation::IrlsStats stats = pest_scenario.get_prior_info_ptr()->irls_reweight(run.get_ctl_pars(), eps, irls_w0, max_dev);
 	PhiComponets phi_after = obj_func->get_phi_comp(run.get_obs(), run.get_ctl_pars(), *regul_scheme_ptr);
 	//the rec stream is left at 2 digits by the jacobian stats above, which turns the factors into "2e+01"
 	streamsize n_prec = os.precision(6);
 	os << endl << "  ---  IRLS (L1) prior information reweighting after iteration " << global_iter_num << "  ---" << endl;
-	os << "    residual floor eps                             : " << eps << endl;
+	if (max_dev >= 0)
+	{
+		os << "    deviations allowed (glm_irls_max_dev)          : " << max_dev << endl;
+		os << "    residual floor eps solved for that cap         : " << stats.eps << "  (minimum " << eps << ")" << endl;
+	}
+	else
+		os << "    residual floor eps                             : " << eps << endl;
 	os << "    prior information equations reweighted         : " << stats.n << endl;
+	os << "    equations with |residual| above eps (active)   : " << stats.n_active << endl;
 	os << "    equations with |residual| below eps (at floor) : " << stats.n_floor << endl;
 	os << "    reweight factor w/w0 min / median / max        : " << stats.fmin << " / " << stats.fmed << " / " << stats.fmax << endl;
 	os << "    regularization phi before / after reweighting  : " << phi_before.regul << " / " << phi_after.regul << endl << endl;
 	os.precision(n_prec);
-	cout << "  irls reweighting: " << stats.n << " prior info equations, " << stats.n_floor << " at floor, regul phi "
+	cout << "  irls reweighting: " << stats.n << " prior info equations, " << stats.n_active << " active, " << stats.n_floor << " at floor, eps " << stats.eps << ", regul phi "
 		<< phi_before.regul << " -> " << phi_after.regul << endl;
 }
 

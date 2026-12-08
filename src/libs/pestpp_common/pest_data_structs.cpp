@@ -412,6 +412,8 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 			svd_pack = REDSVD;
 		else if ((value == "EIGEN") || (value == "JACOBI"))
 			svd_pack = EIGEN;
+		else if (value == "BDCSVD")
+			svd_pack = BDCSVD;
 		else
 		{
 			//throw PestParsingError(line, "Invalid ++svd_pack: \"" + value + "\"");
@@ -526,6 +528,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	{
 		convert_ip(value, glm_irls_start_iter);
 	}
+	else if (key == "GLM_IRLS_MAX_DEV")
+	{
+		convert_ip(value, glm_irls_max_dev);
+	}
 	else if (key == "GLM_REBASE_SUPER")
 	{
 		cout << "++GLM_REBASE_SUPER is deprecated and no longer supported (svd-assist has been "
@@ -607,6 +613,8 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 			glm_normal_form = GLMNormalForm::PRIOR;
 		else if (value == "HP")
 			glm_normal_form = GLMNormalForm::HP;
+		else if (value == "JACOBI")
+			glm_normal_form = GLMNormalForm::JACOBI;
 	}
 
 	else if (key == "GLM_DEBUG_DER_FAIL")
@@ -632,6 +640,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	else if (key == "GLM_PANTHER_LAMBDAS")
     {
         glm_panther_lambdas = pest_utils::parse_string_arg_to_bool(value);
+    }
+	else if (key == "GLM_SCALE_FROZEN_AT_BASE")
+    {
+        glm_scale_frozen_at_base = pest_utils::parse_string_arg_to_bool(value);
     }
 	else if (key == "UPGRADE_AUGMENT")
 	{
@@ -1207,9 +1219,20 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
         convert_ip(value,ies_enif_h_lasso);
         return true;
     }
-    else if (key == "IES_ENIF_H_CV_FOLDS")
+    else if (key == "IES_ENIF_CURRENT_PREC")
     {
-        convert_ip(value,ies_enif_h_cv_folds);
+        ies_enif_current_prec = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_ENIF_PREC_FILE")
+    {
+        //org_value: filenames are case sensitive
+        ies_enif_prec_file = org_value;
+        return true;
+    }
+    else if (key == "IES_LOCALIZER_COMBINE_COMMON")
+    {
+        ies_localizer_combine_common = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
     else if (key == "IES_ENIF_SHRINK")
@@ -1217,20 +1240,9 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
         convert_ip(value,ies_enif_shrink);
         return true;
     }
-    else if (key == "IES_ENIF_ORDER")
-    {
-        //'amd' or 'natural'; the graph code lower-cases whatever arrives here
-        ies_enif_order = value;
-        return true;
-    }
     else if (key == "IES_ENIF_SAVE_H")
     {
         ies_enif_save_h = pest_utils::parse_string_arg_to_bool(value);
-        return true;
-    }
-    else if (key == "IES_USE_PRIOR_PREC")
-    {
-        ies_use_prior_prec = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
     else if (key == "IES_MULTIMODAL_ALPHA")
@@ -1300,6 +1312,40 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
         {
             ies_reinflate_solver.push_back(lower_cp(strip_cp(s)));
         }
+        return true;
+    }
+    else if (key == "IES_REINFLATE_MULTIMODAL_ALPHA")
+    {
+        //checked against [0,1] at initialize, with the rest of the setup errors
+        vector<string> tok;
+        tokenize(value, tok, ",");
+        ies_reinflate_multimodal_alpha.clear();
+        for (const auto& a : tok)
+        {
+            ies_reinflate_multimodal_alpha.push_back(convert_cp<double>(a));
+        }
+        return true;
+    }
+    else if (key == "IES_REINFLATE_STRUCTNOISE_FRAC")
+    {
+        //checked (< 0 error, > 1 warning) at initialize, with the rest of the setup errors
+        vector<string> tok;
+        tokenize(value, tok, ",");
+        ies_reinflate_structnoise_frac.clear();
+        for (const auto& f : tok)
+        {
+            ies_reinflate_structnoise_frac.push_back(convert_cp<double>(f));
+        }
+        return true;
+    }
+    else if (key == "IES_STRUCTNOISE_DEWEIGHT")
+    {
+        ies_structnoise_deweight = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_STRUCTNOISE_EM")
+    {
+        ies_structnoise_em = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
     else if (key == "IES_UPDATE_BY_REALS")
@@ -2071,6 +2117,8 @@ void PestppOptions::summary_legacy(ostream& os) const
 		os << "redsvd" << endl;
 	if (svd_pack == EIGEN)
 		os << "eigen" << endl;
+	if (svd_pack == BDCSVD)
+		os << "bdcsvd" << endl;
 	os << "lambda_scale_fac: ";
 	for (auto s : lambda_scale_vec)
 		os << s << ",";
@@ -2146,15 +2194,19 @@ void PestppOptions::summary_legacy(ostream& os) const
 		norm_str = "PRIOR";
 	else if (glm_normal_form == GLMNormalForm::HP)
 		norm_str = "HP";
+	else if (glm_normal_form == GLMNormalForm::JACOBI)
+		norm_str = "JACOBI";
 	os << "glm_normal_form: " << norm_str << endl;
 	os << "glm_hp_lambdas:" << glm_hp_lambdas << endl;
 	os << "glm_panther_lambdas" << glm_panther_lambdas << endl;
+	os << "glm_scale_frozen_at_base: " << glm_scale_frozen_at_base << endl;
 	os << "glm_debug_der_fail: " << glm_debug_der_fail << endl;
 	os << "glm_debug_lamb_fail: " << glm_debug_lamb_fail << endl;
 	os << "glm_debug_real_fail: " << glm_debug_real_fail << endl;
 	os << "glm_accept_mc_phi: " << glm_accept_mc_phi << endl;
 	os << "glm_irls_eps: " << glm_irls_eps << endl;
 	os << "glm_irls_start_iter: " << glm_irls_start_iter << endl;
+	os << "glm_irls_max_dev: " << glm_irls_max_dev << endl;
 	os << "glm_iter_mc: " << glm_iter_mc << endl;
 	os << "glm_high_2nd_iter_phi: " << glm_debug_high_2nd_iter_phi << endl;
 
@@ -2352,11 +2404,11 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "ies_enif_resid_inflate: " << ies_enif_resid_inflate << endl;
 	os << "ies_enif_graph: " << ies_enif_graph << endl;
 	os << "ies_enif_h_lasso: " << ies_enif_h_lasso << endl;
-	os << "ies_enif_h_cv_folds: " << ies_enif_h_cv_folds << endl;
 	os << "ies_enif_shrink: " << ies_enif_shrink << endl;
-	os << "ies_enif_order: " << ies_enif_order << endl;
+	os << "ies_enif_current_prec: " << ies_enif_current_prec << endl;
+	os << "ies_enif_prec_file: " << ies_enif_prec_file << endl;
+	os << "ies_localizer_combine_common: " << ies_localizer_combine_common << endl;
 	os << "ies_enif_save_h: " << ies_enif_save_h << endl;
-	os << "ies_use_prior_prec: " << ies_use_prior_prec << endl;
 	os << "ies_multimodal_alpha: " << ies_multimodal_alpha << endl;
 	os << "ies_multimodal_weight_exponent: " << ies_multimodal_weight_exponent << endl;
 	os << "ies_multimodal_phi_weight: " << ies_multimodal_phi_weight << endl;
@@ -2375,6 +2427,16 @@ os << endl << "...pestpp-swp options:" << endl;
     for (auto v : ies_reinflate_solver)
         os << v << ",";
     os << endl;
+    os << "ies_reinflate_multimodal_alpha: " << endl;
+    for (auto v : ies_reinflate_multimodal_alpha)
+        os << v << ",";
+    os << endl;
+    os << "ies_reinflate_structnoise_frac: " << endl;
+    for (auto v : ies_reinflate_structnoise_frac)
+        os << v << ",";
+    os << endl;
+    os << "ies_structnoise_deweight: " << ies_structnoise_deweight << endl;
+    os << "ies_structnoise_em: " << ies_structnoise_em << endl;
     os << "ies_updatebyreals: " << ies_updatebyreals << endl;
 
     os << "ies_autoadaloc_indicator_pars: " << endl;
@@ -2414,7 +2476,7 @@ os << endl << "...pestpp-swp options:" << endl;
 void PestppOptions::set_defaults_legacy()
 {
 
-	set_svd_pack(PestppOptions::SVD_PACK::REDSVD);
+	set_svd_pack(PestppOptions::SVD_PACK::BDCSVD);
 
 	
 	set_iter_summary_flag(true);
@@ -2434,10 +2496,12 @@ void PestppOptions::set_defaults_legacy()
 	set_glm_accept_mc_phi(false);
 	set_glm_irls_eps(-1.0);
 	set_glm_irls_start_iter(1);
+	set_glm_irls_max_dev(-1);
 	set_glm_iter_mc(false);
     set_glm_debug_high_2nd_iter_phi(false);
 	set_glm_hp_lambdas(false);
 	set_glm_panther_lambdas(false);
+	set_glm_scale_frozen_at_base(false);
 	set_prediction_names(vector<string>());
 	set_parcov_filename(string());
 	set_obscov_filename(string());
@@ -2500,7 +2564,7 @@ void PestppOptions::set_defaults_legacy()
 	set_sqp_scale_down_factor(1.0);
 	set_sqp_hess_max_cond_num(1E+8);
 	set_sqp_save_cov_every(-1);
-	set_sqp_enforce_bounds(false);
+	set_sqp_enforce_bounds(true);
 	set_sqp_viol_pad(1E-4);
 	set_sqp_reset_hessian_every(-1);
 	set_sqp_use_ensemble_approx_hessian(true);
@@ -2613,11 +2677,11 @@ void PestppOptions::set_defaults_legacy()
     set_ies_enif_resid_inflate(true);
     set_ies_enif_graph("");
     set_ies_enif_h_lasso(0.0);
-    set_ies_enif_h_cv_folds(0);
-    set_ies_enif_shrink(1.0e-3);
-    set_ies_enif_order("amd");
+    set_ies_enif_shrink(-1.0);   //automatic: per-node ridge by cross-validation
+    set_ies_enif_current_prec(false);
+    set_ies_enif_prec_file("");
+    set_ies_localizer_combine_common(false);
     set_ies_enif_save_h(false);
-    set_ies_use_prior_prec(false);
     set_ies_multimodal_alpha(0.0);
     set_ies_multimodal_weight_exponent(0.0);
     set_ies_multimodal_phi_weight(0.5);
@@ -2628,6 +2692,10 @@ void PestppOptions::set_defaults_legacy()
     set_ies_n_iter_reinflate(vector < int > {0});
     set_ies_reinflate_factor(vector < double > {1.0});
     set_ies_reinflate_solver(vector<string>());
+    set_ies_reinflate_multimodal_alpha(vector<double>());
+    set_ies_reinflate_structnoise_frac(vector<double>{0.0});
+    set_ies_structnoise_deweight(false);
+    set_ies_structnoise_em(false);
     set_ies_run_realname("");
 	set_ies_reinflate_num_reals(vector<int>{0});
 	set_ies_use_phi_lambda_iters(false);
@@ -2677,7 +2745,7 @@ void PestppOptions::set_defaults_legacy()
 	set_panther_worker_status_file("");
 	set_reg_use_achievable_target(true);
 	set_panther_agent_no_ping_timeout_secs(-1);
-	set_panther_agent_max_failed_run_delta(3);
+	set_panther_agent_max_failed_run_delta(0);
 	set_panther_debug_loop(false);
 	set_debug_check_par_en_consistency(false);
 	set_panther_debug_fail_freeze(false);
@@ -3051,8 +3119,8 @@ void ControlInfo::set_defaults()
 		phiredstp(0.0), nphistp(0), nphinored(0), relparstp(0.0), nrelpar(0), noptswitch(0),
 		splitswh(0.0), pestmode(PestMode::ESTIMATION) {}*/
 
-	facparmax = 1.1;
-	relparmax = 1.0;
+	facparmax = 10.0;
+	relparmax = 10.0;
 	facorig = 0.001;
 	phiredswh = 0.1;
 	noptmax = 0;
