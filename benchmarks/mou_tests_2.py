@@ -3363,3 +3363,154 @@ def mou_preemption_screening_test():
     print("RESULT mou preemption screening PASS ({0} population file(s) compared, "
           "{1} runs vs {2}, {3} abandoned)".format(checked, n_runs["on"], n_runs["off"],
                                                    n_abandoned))
+
+
+def _pso_order_run(name, par_order, _exe_path=None, _port=None, _root=None):
+    """runs a small pso + risk objective problem with the parameters in par_order in the control file.
+
+    dec vars x1 (0 to 0.7) and x2 (0 to 2), plus _risk_ (0.5 to 0.95). one non-decision
+    adjustable par a_nd (0 to 10, parval1 5) that is the only uncertain par in the stack.
+    objective is x1 + x2 (min), constraint is x1 + x2 + 0.1(a_nd - 5) >= 0.3, so more risk
+    costs a bigger x1 + x2. returns the dv populations for generations 1 on (the pso children).
+    """
+    _exe_path = exe_path if _exe_path is None else _exe_path
+    _port = port if _port is None else _port
+    _root = test_root if _root is None else _root
+    t_d = os.path.join(_root, name + "_template")
+    if os.path.exists(t_d):
+        shutil.rmtree(t_d)
+    os.makedirs(t_d)
+
+    bounds = {"x1": (0.0, 0.7, 0.35), "x2": (0.0, 2.0, 1.0), "_risk_": (0.5, 0.95, 0.75),
+              "a_nd": (0.0, 10.0, 5.0)}
+    with open(os.path.join(t_d, "forward_run.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("x1, x2, a = v['x1'], v['x2'], v['a_nd']\n")
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    f.write('obj {0:.15e}\\n'.format(x1 + x2))\n")
+        f.write("    f.write('con {0:.15e}\\n'.format(x1 + x2 + 0.1 * (a - 5.0)))\n")
+    with open(os.path.join(t_d, "in.dat.tpl"), "w") as f:
+        f.write("ptf ~\n")
+        for pname in bounds:
+            f.write("{0} ~{0:<20s}~\n".format(pname))
+    with open(os.path.join(t_d, "out.dat.ins"), "w") as f:
+        f.write("pif ~\nl1 w !obj!\nl1 w !con!\n")
+    with open(os.path.join(t_d, "in.dat"), "w") as f:
+        for pname, b in bounds.items():
+            f.write("{0} {1}\n".format(pname, b[2]))
+    pyemu.os_utils.run("python forward_run.py", cwd=t_d)
+
+    pst = pyemu.Pst.from_io_files([os.path.join(t_d, "in.dat.tpl")], [os.path.join(t_d, "in.dat")],
+                                  [os.path.join(t_d, "out.dat.ins")], [os.path.join(t_d, "out.dat")],
+                                  pst_path=".")
+    par = pst.parameter_data
+    par.loc[:, "partrans"] = "none"
+    par.loc[:, "parchglim"] = "relative"
+    for pname, (lb, ub, val) in bounds.items():
+        par.loc[pname, "parlbnd"] = lb
+        par.loc[pname, "parubnd"] = ub
+        par.loc[pname, "parval1"] = val
+    par.loc[["x1", "x2"], "pargp"] = "decvars"
+    par.loc["_risk_", "pargp"] = "risk"
+    par.loc["a_nd", "pargp"] = "nondec"
+    pst.parameter_data = par.loc[par_order, :]
+    pst.rectify_pgroups()
+    obs = pst.observation_data
+    obs.loc[:, "weight"] = 1.0
+    obs.loc["obj", "obgnme"] = "less_than_obj"
+    obs.loc["con", "obgnme"] = "greater_than"
+    obs.loc["con", "obsval"] = 0.3
+
+    # the initial population is supplied with every par as a column, in par_order. a drawn
+    # population only holds the dec vars (in dec var order), so the positions always line up and
+    # the bug can't show - it takes a supplied population (e.g. a restart) carrying the other pars
+    npop = 20
+    rng = np.random.default_rng(3)
+    pop = pd.DataFrame(index=["m{0}".format(i) for i in range(npop)])
+    for pname in par_order:
+        lb, ub, val = bounds[pname]
+        pop.loc[:, pname] = val if pname == "a_nd" else rng.uniform(lb, ub, npop)
+    pop.to_csv(os.path.join(t_d, "init_pop.csv"))
+
+    pst.model_command = "python forward_run.py"
+    pst.pestpp_options["mou_dv_population_file"] = "init_pop.csv"
+    pst.pestpp_options["opt_dec_var_groups"] = "decvars"
+    pst.pestpp_options["mou_objectives"] = "obj"
+    pst.pestpp_options["mou_risk_objective"] = True
+    pst.pestpp_options["opt_chance_points"] = "single"
+    pst.pestpp_options["opt_stack_size"] = 20
+    pst.pestpp_options["opt_recalc_chance_every"] = 1000
+    pst.pestpp_options["mou_generator"] = "pso"
+    pst.pestpp_options["mou_pso_dv_bound_handling"] = "clamp"
+    pst.pestpp_options["mou_population_size"] = 20
+    pst.pestpp_options["mou_save_population_every"] = 1
+    pst.pestpp_options["overdue_giveup_fac"] = 1.0e10
+    pst.control_data.noptmax = 5
+    pst.write(os.path.join(t_d, name + ".pst"), version=2)
+
+    m_d = os.path.join(_root, name + "_master")
+    pyemu.os_utils.start_workers(t_d, _exe_path, name + ".pst", 5, worker_root=_root,
+                                 master_dir=m_d, verbose=True, port=_port)
+
+    # the control file order is what the test is about, so make sure pyemu wrote it as asked
+    written = pd.read_csv(os.path.join(t_d, name + ".par_data.csv")).parnme.str.lower().tolist()
+    assert written == par_order, "control file par order {0} != {1}".format(written, par_order)
+    pops = []
+    for gen in range(1, pst.control_data.noptmax + 1):
+        f = os.path.join(m_d, "{0}.{1}.dv_pop.csv".format(name, gen))
+        assert os.path.exists(f), "missing dv population file " + f
+        df = pd.read_csv(f, index_col=0)
+        df.columns = [c.lower() for c in df.columns]
+        pops.append(df)
+    return pd.concat(pops)
+
+
+def _pso_order_check(children, label):
+    """the pso children must leave a_nd alone and keep each dec var in its own bounds"""
+    errs = []
+    if "a_nd" in children.columns:
+        moved = (children.a_nd - 5.0).abs() > 1.0e-10
+        if moved.any():
+            errs.append("{0}: non-decision par a_nd moved off 5.0 in {1} of {2} children (values {3:.4g} to {4:.4g})".format(
+                label, moved.sum(), children.shape[0], children.a_nd.min(), children.a_nd.max()))
+    # a value sitting exactly on another var's bound means that bound was applied to it. this is
+    # checked by count rather than by min/max because when the archive is smaller than the
+    # population, mou tops the pso population up with a few de children (also named _pso), and
+    # de doesn't have the problem, so those can land anywhere
+    # x1 is 0 to 0.7; sitting at 0.5 means it got _risk_'s lower bound
+    n = int(((children.x1 - 0.5).abs() < 1.0e-10).sum())
+    if n > 0:
+        errs.append("{0}: x1 exactly 0.5 (_risk_'s lower bound) in {1} of {2} children, x1 min {3:.4g}".format(
+            label, n, children.shape[0], children.x1.min()))
+    # _risk_ is 0.5 to 0.95; sitting at 0.7 means it got x1's upper bound
+    n = int(((children._risk_ - 0.7).abs() < 1.0e-10).sum())
+    if n > 0:
+        errs.append("{0}: _risk_ exactly 0.7 (x1's upper bound) in {1} of {2} children, _risk_ max {3:.4g}".format(
+            label, n, children.shape[0], children._risk_.max()))
+    return errs
+
+
+def pso_dv_par_order_test(_exe_path=None, _port=None, _root=None):
+    """pso must apply dec var bounds by name, not by position in the parameter vector.
+
+    the initial population is supplied as a csv holding every par, as a restart would be. the
+    same problem is run twice, only the parameter order (control file and population file)
+    changes:
+      "sorted": _risk_, a_nd, x1, x2 - what pyemu writes when it sorts by name. with the bounds
+        applied by position, _risk_ gets x1's bounds (capped at 0.7), a_nd gets x2's bounds and
+        x1 gets _risk_'s bounds (floored at 0.5).
+      "dv_first": x1, x2, _risk_, a_nd - dec vars first in the order mou builds its dec var list,
+        _risk_ right after, so the positions happen to line up.
+    both orders must give pso children with a_nd untouched and x1 and _risk_ free to use their own
+    bounds.
+    """
+    errs = []
+    for label, order in [("dv_first", ["x1", "x2", "_risk_", "a_nd"]),
+                         ("sorted", ["_risk_", "a_nd", "x1", "x2"])]:
+        children = _pso_order_run("pso_order_" + label, order, _exe_path=_exe_path, _port=_port, _root=_root)
+        print("{0}: {1} children, a_nd {2:.4g} to {3:.4g}, x1 {4:.4g} to {5:.4g}, _risk_ {6:.4g} to {7:.4g}".format(
+            label, children.shape[0], children.a_nd.min() if "a_nd" in children.columns else np.nan,
+            children.a_nd.max() if "a_nd" in children.columns else np.nan,
+            children.x1.min(), children.x1.max(), children._risk_.min(), children._risk_.max()))
+        errs.extend(_pso_order_check(children, label))
+    assert len(errs) == 0, "\n".join(errs)

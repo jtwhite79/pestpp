@@ -5454,6 +5454,26 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 	Parameters lb = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ub = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
 
+	// the population can hold more than the dec vars (e.g. a supplied dv population file that
+	// carries every par) and in any order, so find each dec var's column by name. dv_idx[j] is
+	// the column of dv_names[j]; is_dv marks the columns that pso is allowed to move
+	vector<string> dp_var_names = _dp.get_var_names();
+	map<string, int> dp_var_idx;
+	for (int k = 0; k < dp_var_names.size(); k++)
+		dp_var_idx[dp_var_names[k]] = k;
+	vector<int> dv_idx;
+	vector<bool> is_dv(dp_var_names.size(), false);
+	for (auto& dv_name : dv_names)
+	{
+		if (dp_var_idx.find(dv_name) == dp_var_idx.end())
+			throw_moea_error("get_updated_pso_velocity(): decision variable '" + dv_name + "' not found in dv population");
+		dv_idx.push_back(dp_var_idx.at(dv_name));
+		is_dv[dv_idx.back()] = true;
+	}
+	// pbest and the archive should share the population's columns, but get them by name if not
+	bool pbest_aligned = pso_pbest_dp.get_var_names() == dp_var_names;
+	bool archive_aligned = dp_archive.get_var_names() == dp_var_names;
+
 	real_names = _dp.get_real_names();
 	for (int i = 0; i < _dp.shape().first; i++)
 	{
@@ -5471,8 +5491,14 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 		r = uniform_draws(num_dv, 0.0, 1.0, rand_gen);
 		rand2 = stlvec_2_eigenvec(r);
 		cur_real = _dp.get_real_vector(real_name);
-		p_best = pso_pbest_dp.get_real_vector(real_name);
-		g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		if (pbest_aligned)
+			p_best = pso_pbest_dp.get_real_vector(real_name);
+		else
+			p_best = pso_pbest_dp.get_eigen(vector<string>{real_name}, dp_var_names).row(0);
+		if (archive_aligned)
+			g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		else
+			g_best = dp_archive.get_eigen(vector<string>{gbest_solutions[i]}, dp_var_names).row(0);
 
 		inertia_comp = omega * cur_vel.array();
 		cog_comp = cog_const * rand1.array() * (p_best.array() - cur_real.array());
@@ -5480,42 +5506,53 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 
 		new_par_vel = inertia_comp + cog_comp + social_comp;
 		new_par_dval = cur_real.array() + new_par_vel.array();
+		// non-dec-var columns stay at the member's own values with zero velocity
+		for (int k = 0; k < is_dv.size(); k++)
+		{
+			if (!is_dv[k])
+			{
+				new_par_vel[k] = 0.0;
+				new_par_dval[k] = cur_real[k];
+			}
+		}
 
 		if (pso_dv_bound_handling == "CLAMP") //this replaces the original "reset/basic"
 		{
 			for (int j = 0; j < dv_names.size(); j++)
 			{
+				int k = dv_idx[j];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
-				double new_dv, cur_dv;
-				new_dv = new_par_dval[j];
+				double new_dv;
+				new_dv = new_par_dval[k];
 				new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 				new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-				new_par_dval[j] = new_dv;
+				new_par_dval[k] = new_dv;
 			}
 		}
 		else
 		{
 			
-			double new_dv, cur_dv;
+			double new_dv;
 			vector<string> dv_out_of_bounds;
 			for (int j = 0; j < dv_names.size(); j++)
 			{
-				double old_par_vel = new_par_vel[j];
+				int k = dv_idx[j];
+				double old_par_vel = new_par_vel[k];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
 
 				double vmax = pso_vmax[dv_names[j]];
-				if (new_par_vel[j] > vmax + FLOAT_EPSILON) {
-					new_par_vel[j] = vmax;
+				if (new_par_vel[k] > vmax + FLOAT_EPSILON) {
+					new_par_vel[k] = vmax;
 				}
-				else if (new_par_vel[j] < -vmax - FLOAT_EPSILON) {
-					new_par_vel[j] = -vmax;
+				else if (new_par_vel[k] < -vmax - FLOAT_EPSILON) {
+					new_par_vel[k] = -vmax;
 				}
 
-				new_dv = cur_real[j] + new_par_vel[j];
-				new_par_dval[j] = new_dv;
-				double curr_vel = new_par_vel[j];
+				new_dv = cur_real[k] + new_par_vel[k];
+				new_par_dval[k] = new_dv;
+				double curr_vel = new_par_vel[k];
 				int draws = 0, actual_draws, max_draws;
 				if (pest_scenario.get_pestpp_options().get_mou_debug_dv_handling())
 					max_draws = 0;
@@ -5529,9 +5566,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 					{
 						double wiggle_room = 0;
 						if ((new_dv > ub_val + FLOAT_EPSILON))
-							wiggle_room = ub_val - cur_real[j];
+							wiggle_room = ub_val - cur_real[k];
 						else if ((new_dv < lb_val - FLOAT_EPSILON))
-							wiggle_room = lb_val - cur_real[j];
+							wiggle_room = lb_val - cur_real[k];
 						else
 							throw_moea_error("invalid dv value in pso velocity calculation");
 
@@ -5543,28 +5580,28 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							ss << "at dv: " << dv_names[j] << endl;
 							ss << setprecision(17) << fixed
 								<< "wiggle room: " << wiggle_room << endl
-								<< "inertia component: " << inertia_comp[j] << endl
-								<< "cognitive component: " << cog_comp[j] << endl
-								<< "social component: " << social_comp[j] << endl
-								<< "current dv: " << cur_real[j] << endl
+								<< "inertia component: " << inertia_comp[k] << endl
+								<< "cognitive component: " << cog_comp[k] << endl
+								<< "social component: " << social_comp[k] << endl
+								<< "current dv: " << cur_real[k] << endl
 								<< "new dv: " << new_dv << endl
-								<< "pbest: " << p_best[j] << endl
-								<< "gbest: " << g_best[j] << endl
+								<< "pbest: " << p_best[k] << endl
+								<< "gbest: " << g_best[k] << endl
 							    << "seems we're stuck in infinite loop in pso velocity calculation" << endl
 								<< "CLAMPING this dv" << endl;
 							ofstream& frec = file_manager.rec_ofstream();
 							frec << ss.str();
 
-							new_dv = new_par_dval[j];
+							new_dv = new_par_dval[k];
 							new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 							new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-							new_par_dval[j] = new_dv;
-							new_par_vel[j] = old_par_vel;
+							new_par_dval[k] = new_dv;
+							new_par_vel[k] = old_par_vel;
 							break;
 						}
 
 						//Adam's recursive perturbation algo to seek new feasible dv
-						if (pso_dv_bound_handling == "REPERTURB" || "HYBRID")
+						if ((pso_dv_bound_handling == "REPERTURB") || (pso_dv_bound_handling == "HYBRID"))
 						{
 							double curr_dv = new_dv;
 
@@ -5576,19 +5613,19 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							if ((2 * abs(wiggle_room) / (ub_val - lb_val)) < r3[0] - FLOAT_EPSILON &&
 								(pso_dv_bound_handling == "HYBRID"))
 							{
-								new_dv = new_par_dval[j];
+								new_dv = new_par_dval[k];
 								new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 								new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-								new_par_dval[j] = new_dv;
-								new_par_dval[j] = new_dv;
+								new_par_dval[k] = new_dv;
+								new_par_dval[k] = new_dv;
 								break;
 							}
 
-							inertia_comp[j] = omega * curr_vel;
-							cog_comp[j] = cog_const * r1[0] * (p_best[j] - curr_dv);
-							social_comp[j] = social_const * r2[0] * (g_best[j] - curr_dv);
+							inertia_comp[k] = omega * curr_vel;
+							cog_comp[k] = cog_const * r1[0] * (p_best[k] - curr_dv);
+							social_comp[k] = social_const * r2[0] * (g_best[k] - curr_dv);
 
-							curr_vel = inertia_comp[j] + cog_comp[j] + social_comp[j];
+							curr_vel = inertia_comp[k] + cog_comp[k] + social_comp[k];
 
 							double vmax = pso_vmax[dv_names[j]];
 							if (curr_vel > vmax + FLOAT_EPSILON) {
@@ -5598,9 +5635,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 								curr_vel = -vmax;
 							}
 							new_dv = curr_dv + curr_vel;
-							new_par_dval[j] = new_dv;
-							//new_par_vel[j] = curr_vel;
-							new_par_vel[j] = new_dv - cur_real[j];
+							new_par_dval[k] = new_dv;
+							//new_par_vel[k] = curr_vel;
+							new_par_vel[k] = new_dv - cur_real[k];
 						}
 						else
 							throw_moea_error("invalid pso_dv_bound_handling option. Choose between REPERTURB, CLAMP, or HYBRID");
