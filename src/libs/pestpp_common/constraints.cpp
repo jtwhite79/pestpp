@@ -292,6 +292,29 @@ Constraints::Constraints(Pest& _pest_scenario, FileManager* _file_mgr_ptr, Outpu
  * @param ctl_ord_dec_var_names Description.
  * @param _dbl_max Description.
  */
+/**
+ * @brief Split a nested stack row name '<stack real>||<member>' into its two parts.
+ *
+ * @param n the row name
+ * @param which "par" or "obs", for the error message
+ */
+pair<string, string> Constraints::split_nested_stack_name(const string& n, const string& which)
+{
+	if (n.find(NESTED_STACK_NAME_SEP) == string::npos)
+		throw_constraints_error("no nested stack name sep chars ('" +
+			NESTED_STACK_NAME_SEP + "') in " + which + " stack name: " + n);
+	vector<string> tokens;
+	pest_utils::tokenize(n, tokens, NESTED_STACK_NAME_SEP);
+	if (tokens.size() > 2)
+		throw_constraints_error("too many nested stack name sep chars ('" +
+			NESTED_STACK_NAME_SEP + "') in " + which + " stack name: " + n);
+	if (tokens.size() < 2)
+		throw_constraints_error("too few entries in split nested stack name: " + n +
+			", expecting <stack_name>" + NESTED_STACK_NAME_SEP + "<member_name>");
+	return pair<string, string>(tokens[0], tokens[1]);
+}
+
+
 void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_max)
 {
 	/* initialize the constraint class, most of this is to deal with chances*/
@@ -729,61 +752,42 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				{
 
 					stack_pe.transform_ip(ParameterEnsemble::transStatus::CTL);
-					vector<string> tokens, keep_org_names, keep_new_names, var_names = stack_pe.get_var_names();
-					string member_name, last_member_name = "";
+					vector<string> var_names = stack_pe.get_var_names();
+					//rows are grouped by member name, not by where they sit in the file, so a file
+					//whose rows are not in member order reads the same as one that is
+					vector<string> member_order;
+					map<string, pair<vector<string>, vector<string>>> member_rows;
 					for (auto n : stack_pe.get_real_names())
 					{
-						if (n.find_first_of(NESTED_STACK_NAME_SEP) == string::npos)
-							throw_constraints_error("no nested stack name sep chars ('" +
-								NESTED_STACK_NAME_SEP + "') in par stack name: " + n);
-						else
-						{
-							tokens.clear();
-							pest_utils::tokenize(n,tokens, NESTED_STACK_NAME_SEP);
-							if (tokens.size() > 2)
-							{
-								throw_constraints_error("too many nested stack name sep chars ('" +
-									NESTED_STACK_NAME_SEP + "') in par stack name: " + n);
-							}
-							if (tokens.size() < 2)
-							{
-								throw_constraints_error("too few entries in split nested stack name: "+n+
-									", expecting <stack_name>"+NESTED_STACK_NAME_SEP+"<member_name>");
-							}
-							member_name = tokens[1];
-							if (member_name != last_member_name)
-							{
-								Parameters ctl_pars = pest_scenario.get_ctl_parameters();
-								Eigen::VectorXd real = stack_pe.get_real_vector(n);
-								ctl_pars.update_without_clear(var_names, real);
-								//store in numeric (transformed) space, the same as add_runs() does
-								pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ctl_pars);
-								stack_pe_map[member_name] = ctl_pars;
-								last_member_name = member_name;
-								keep_org_names.clear();
-								keep_new_names.clear();
-								keep_org_names.push_back(n);
-								keep_new_names.push_back(tokens[0]);
-							}
-							else
-							{
-								keep_org_names.push_back(n);
-								keep_new_names.push_back(tokens[0]);
-							}
-
-						}
+						pair<string, string> sm = split_nested_stack_name(n, "par");
+						if (member_rows.find(sm.second) == member_rows.end())
+							member_order.push_back(sm.second);
+						member_rows[sm.second].first.push_back(n);
+						member_rows[sm.second].second.push_back(sm.first);
 					}
-					//set the stack pe attribute in case the chances need to be recalc'd
-					Eigen::MatrixXd real_mat = stack_pe.get_eigen(keep_org_names, vector<string>());
-					stack_pe = ParameterEnsemble(&pest_scenario, &rand_gen, real_mat, keep_new_names, var_names);
+					for (auto& member_name : member_order)
+					{
+						Parameters ctl_pars = pest_scenario.get_ctl_parameters();
+						Eigen::VectorXd real = stack_pe.get_real_vector(member_rows.at(member_name).first[0]);
+						ctl_pars.update_without_clear(var_names, real);
+						//store in numeric (transformed) space, the same as add_runs() does
+						pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ctl_pars);
+						stack_pe_map[member_name] = ctl_pars;
+					}
+					//set the stack pe attribute in case the chances need to be recalc'd: one member's
+					//full set of stack rows (they all share the same stack realizations)
+					const pair<vector<string>, vector<string>>& last_rows = member_rows.at(member_order.back());
+					Eigen::MatrixXd real_mat = stack_pe.get_eigen(last_rows.first, vector<string>());
+					stack_pe = ParameterEnsemble(&pest_scenario, &rand_gen, real_mat, last_rows.second, var_names);
 				}
 
 				if ((size_passed) && (stack_pe.shape().first > stack_size))
 				{
 					vector<int> drop_rows;
-					for (int i = stack_size - 1; i < stack_pe.shape().first; i++)
+					//keep rows 0..stack_size-1
+					for (int i = stack_size; i < stack_pe.shape().first; i++)
 						drop_rows.push_back(i);
-					f_rec << "droppping " << drop_rows.size() << "realizations from par stack b/c of ++opt_stack_size req" << endl;
+					f_rec << "droppping " << drop_rows.size() << " realizations from par stack b/c of ++opt_stack_size req" << endl;
 					stack_pe.drop_rows(drop_rows);
 				}
 			}
@@ -877,68 +881,58 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						throw_constraints_error("restarting with opt_chance_points=='all' requires both the par and obs nested stack files");
 
 					}
-					vector<string> tokens, keep_org_names, keep_new_names, var_names = stack_pe.get_var_names();
-					missing.clear();
-					string member_name, last_member_name = "";
+					//group the rows by member name, as for the par stack
+					vector<string> member_order;
+					map<string, pair<vector<string>, vector<string>>> member_rows;
 					for (auto n : stack_oe.get_real_names())
 					{
-						if (n.find_first_of(NESTED_STACK_NAME_SEP) == string::npos)
-							throw_constraints_error("no nested stack name sep chars ('" +
-								NESTED_STACK_NAME_SEP + "') in obs stack name: " + n);
-						else
+						pair<string, string> sm = split_nested_stack_name(n, "obs");
+						if (member_rows.find(sm.second) == member_rows.end())
+							member_order.push_back(sm.second);
+						member_rows[sm.second].first.push_back(n);
+						member_rows[sm.second].second.push_back(sm.first);
+					}
+					//members in only one of the two files can't be used: drop them from both and
+					//say which they are
+					vector<string> obs_only, par_only;
+					stringstream wss;
+					for (auto& member_name : member_order)
+					{
+						if (stack_pe_map.find(member_name) == stack_pe_map.end())
 						{
-							tokens.clear();
-							pest_utils::tokenize(n, tokens, NESTED_STACK_NAME_SEP);
-							if (tokens.size() > 2)
-							{
-								throw_constraints_error("too many nested stack name sep chars ('" +
-									NESTED_STACK_NAME_SEP + "') in obs stack name: " + n);
-							}
-							if (tokens.size() < 2)
-							{
-								throw_constraints_error("too few entries in split nested stack name: " + n +
-									", expecting <stack_name>" + NESTED_STACK_NAME_SEP + "<member_name>");
-							}
-							member_name = tokens[1];
-							if (last_member_name == "")
-								last_member_name = member_name;
-							if (stack_pe_map.find(member_name) == stack_pe_map.end())
-								missing.push_back(member_name);
-							else if (member_name != last_member_name)
-							{
-								Eigen::MatrixXd stack_mat = stack_oe.get_eigen(keep_org_names,vector<string>());
-								ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, keep_new_names, stack_oe.get_var_names());
-								stack_oe_map[last_member_name] = _oe_stack;
-								last_member_name = member_name;
-								keep_org_names.clear();
-								keep_org_names.push_back(n);
-								keep_new_names.clear();
-								keep_new_names.push_back(tokens[0]);
-							}
-							else
-							{
-								keep_new_names.push_back(tokens[0]);
-								keep_org_names.push_back(n);
-							}
-
+							obs_only.push_back(member_name);
+							continue;
 						}
+						const pair<vector<string>, vector<string>>& rows = member_rows.at(member_name);
+						Eigen::MatrixXd stack_mat = stack_oe.get_eigen(rows.first, vector<string>());
+						ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, rows.second, stack_oe.get_var_names());
+						stack_oe_map[member_name] = _oe_stack;
 					}
-					if (keep_org_names.size() > 0)
-					{
-						Eigen::MatrixXd stack_mat = stack_oe.get_eigen(keep_org_names, vector<string>());
-						ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, keep_new_names, stack_oe.get_var_names());
-						stack_oe_map[last_member_name] = _oe_stack;
-					}
-					
-					if (missing.size() > 0)
-					{
-						if (missing.size() == stack_pe_map.size())
-							throw_constraints_error("all nested par stack names are missing from nested obs stack");
-						for (auto m : missing)
-							stack_pe_map.erase(m);
-					}
+					for (auto& pm : stack_pe_map)
+						if (member_rows.find(pm.first) == member_rows.end())
+							par_only.push_back(pm.first);
+					for (auto& m : par_only)
+						stack_pe_map.erase(m);
 					if (stack_oe_map.size() == 0)
-						throw_constraints_error("no nested obs stack names could be matched to nested par stack names...");
+						throw_constraints_error("none of the members in the nested obs stack file are in the nested par stack file");
+					if (obs_only.size() > 0)
+					{
+						wss.str("");
+						wss << "WARNING: " << obs_only.size() << " member(s) in the nested obs stack are not in the nested par stack, not using their stacks: ";
+						for (auto& m : obs_only)
+							wss << m << " ";
+						f_rec << wss.str() << endl;
+						cout << wss.str() << endl;
+					}
+					if (par_only.size() > 0)
+					{
+						wss.str("");
+						wss << "WARNING: " << par_only.size() << " member(s) in the nested par stack are not in the nested obs stack, not using their stacks: ";
+						for (auto& m : par_only)
+							wss << m << " ";
+						f_rec << wss.str() << endl;
+						cout << wss.str() << endl;
+					}
 					
 
 				}
@@ -946,9 +940,10 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				else if (((size_passed) || (stack_pe.shape().first > 0)) && (stack_oe.shape().first > stack_size))
 				{
 					vector<int> drop_rows;
-					for (int i = stack_size - 1; i < stack_oe.shape().first; i++)
+					//keep rows 0..stack_size-1
+					for (int i = stack_size; i < stack_oe.shape().first; i++)
 						drop_rows.push_back(i);
-					f_rec << "droppping " << drop_rows.size() << "realizations from obs stack b/c of ++opt_stack_size req" << endl;
+					f_rec << "droppping " << drop_rows.size() << " realizations from obs stack b/c of ++opt_stack_size req" << endl;
 					stack_oe.drop_rows(drop_rows);
 				}
 				if (stack_oe_map.size() > 0)
@@ -3099,6 +3094,45 @@ pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string rea
 		file_mgr_ptr->rec_ofstream() << "debug = true, failing first stack realization for " << real_name <<  endl;
 	}
 	stringstream ss;
+	//a run that finished but gave nan/inf for a constraint can't go into the stack stats - one
+	//such value makes the constraint's stack mean and std nan, and every shifted value with them.
+	//treat it the same as a failed run
+	{
+		set<int> sfailed(failed_runs.begin(), failed_runs.end());
+		map<string, int> vmap = _stack_oe.get_var_map();
+		vector<int> ccols;
+		for (auto& cname : ctl_ord_obs_constraint_names)
+		{
+			auto it = vmap.find(cname);
+			if (it != vmap.end())
+				ccols.push_back(it->second);
+		}
+		const Eigen::MatrixXd* mat = _stack_oe.get_eigen_ptr();
+		int nbad = 0;
+		for (int i = 0; i < mat->rows(); i++)
+		{
+			if (sfailed.find(i) != sfailed.end())
+				continue;
+			for (auto j : ccols)
+			{
+				if (!std::isfinite((*mat)(i, j)))
+				{
+					failed_runs.push_back(i);
+					sfailed.insert(i);
+					nbad++;
+					break;
+				}
+			}
+		}
+		if (nbad > 0)
+		{
+			ss.str("");
+			ss << "WARNING: " << nbad << " stack runs for realization " << real_name
+				<< " gave nan/inf for a constraint, treating them as failed";
+			file_mgr_ptr->rec_ofstream() << ss.str() << endl;
+			cout << ss.str() << endl;
+		}
+	}
 	if (failed_runs.size() > 0)
 	{
 		ss.str("");
@@ -3330,6 +3364,18 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 			population_stack_pe_run_map.erase(d);
 			stack_pe_map.erase(d);
 		}
+		//every member lost too many stack runs: there is nothing to compute the chances from.
+		//going on would leave the nested stack unset (a crash when it is saved) and the
+		//constraints unshifted, so stop here and say why
+		if (stack_oe_map.size() == 0)
+		{
+			ss.str("");
+			ss << "all " << drop_members.size() << " population members were dropped from the chance calcs in generation "
+				<< iter << " because too few of their stack runs succeeded (each needs at least " << MIN_STACK_REALS
+				<< ") - the stack-based chance constraints/objectives can not be computed.  see the stack run "
+				<< "warnings above for each member";
+			throw_constraints_error(ss.str());
+		}
 		//update nested pe for any failed runs
 		nested_pe.keep_rows(nested_oe.get_real_names());
 		nested_pe.reset_org_real_names();
@@ -3438,10 +3484,10 @@ void Constraints::nested_stack_stdev_summary(map<string, ObservationEnsemble>& _
 		mean = cvals.mean();
 		mn = cvals.minCoeff();
 		mx = cvals.maxCoeff();
-		cvals = cvals.array() - mn;
-		st = cvals.array().pow(2).sum();
-		if (st > 0)
-			st = sqrt(st);
+		//the stdev of the members' stack stdevs, about their mean
+		st = 0.0;
+		if (cvals.size() > 1)
+			st = sqrt((cvals.array() - mean).pow(2).sum() / double(cvals.size() - 1));
 		ss << setw(mxlen) << cname << " ";
 		ss << setw(8) << cvals.size() << " ";
 		ss << setw(12) << mean << " ";
@@ -3750,6 +3796,12 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	//size the nested stack once and fill each member's block in place - appending one
 	//member at a time reallocated and copied the whole (members * stack) x npar matrix
 	//every time
+	//the dec var values copied into each member's stack runs come from current_pe, so the stack
+	//has to be in the same (transformed or not) space.  a stack read back from nested stack files
+	//on a restart is in control file space while the population is numeric - writing numeric
+	//values into it ran every stack run at log10 of a log-transformed dec var
+	if (stack_pe.get_trans_status() != current_pe.get_trans_status())
+		stack_pe.transform_ip(current_pe.get_trans_status());
 	names1 = stack_pe.get_real_names();
 	int n_stack = names1.size();
 	for (const auto& real_info : current_pe.get_real_map())

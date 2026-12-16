@@ -1160,6 +1160,11 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
 	convert_ip(value, ies_pdc_sigma_distance);
 	return true;
 	}
+	else if (key == "IES_PDC_MAHA")
+	{
+	ies_pdc_maha = pest_utils::parse_string_arg_to_bool(value);
+	return true;
+	}
 	else if (key == "IES_USE_MDA")
 	{
 	ies_use_mda = pest_utils::parse_string_arg_to_bool(value);
@@ -2371,6 +2376,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "ies_drop_conflicts: " << ies_drop_conflicts << endl;
 	os << "ies_save_rescov:" << ies_save_rescov << endl;
 	os << "ies_pdc_sigma_distance: " << ies_pdc_sigma_distance << endl;
+	os << "ies_pdc_maha: " << ies_pdc_maha << endl;
 	os << "ies_use_mda: " << ies_use_mda << endl;
 	os << "ies_mda_init_fac: " << ies_mda_init_fac << endl;
 	os << "ies_mda_dec_fac: " << ies_mda_dec_fac << endl;
@@ -2638,6 +2644,7 @@ void PestppOptions::set_defaults_legacy()
 	set_ies_drop_conflicts(false);
 	set_ies_save_rescov(false);
 	set_ies_pdc_sigma_distance(-1.0);
+	set_ies_pdc_maha(false);
 	set_ies_use_mda(false);
 	set_ies_mda_init_fac(10);
 	set_ies_mda_dec_fac(0.5);

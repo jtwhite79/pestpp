@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import platform
 import pyemu
+import pytest
 sys.path.append(os.path.join("..","benchmarks"))
 import opt_test_suite_helper as mou_suite_helper
 
@@ -3592,3 +3593,405 @@ def pso_dv_par_order_test(_exe_path=None, _port=None, _root=None):
             children.x1.min(), children.x1.max(), children._risk_.min(), children._risk_.max()))
         errs.extend(_pso_order_check(children, label))
     assert len(errs) == 0, "\n".join(errs)
+
+
+# ------------------------------------------------------------------------------------------
+#  chance constraints with the multi-generational population and fixed pars
+#
+#  a tiny problem run through the external ('/e') run manager so the whole thing takes
+#  seconds: 4 dec vars, 2 fixed pars, 3 uncertain pars that make up the stack, two
+#  objectives and one chance constraint.  the /e model fills every run in the run-storage
+#  file through pyemu's RunStor and marks some runs failed - a few members fail most of
+#  their stack runs, so they get dropped from the chance calcs, the same as a real run.
+# ------------------------------------------------------------------------------------------
+
+def _mg_model_source():
+    return r'''
+import glob
+import hashlib
+import numpy as np
+import pyemu
+
+rns_file = [f for f in glob.glob("*.rns")][0]
+rns = pyemu.helpers.RunStor(rns_file)
+header, pnames, onames = pyemu.helpers.RunStor.file_info(rns_file)
+df = rns.get_data()
+todo = np.where(df.run_status.values == 0)[0]
+p = {n: df.loc[:, n].values for n in pnames}
+d = np.column_stack([p["d{0}".format(i)] for i in range(1, 5)])
+out = {"obj1": d.sum(axis=1) + 0.2 * p["u1"] + p["f1"],
+       "obj2": ((1.0 - d) ** 2).sum(axis=1) + 0.2 * p["u2"] + p["f2"],
+       # the stack spread of c1 depends on d3, so members' stacks differ
+       "c1": d[:, 0] + d[:, 1] + 0.3 * p["u3"] * (0.5 + d[:, 2]),
+       "fchk": 10.0 * p["f1"] + p["f2"]}
+# mode.txt picks how runs fail:
+#   default     a few members (picked by their dec vars) fail most runs, the rest now and then
+#   nofail      nothing fails
+#   stack_fail  every stack run fails (a stack run is one where the uncertain pars are
+#               not all at their control file value of 0.0)
+#   nan_stack   nothing fails, but some stack runs give nan for the constraint
+#   outlier     nothing fails, but a few stack runs give a constraint value far off the rest
+import os
+mode = open("mode.txt").read().strip() if os.path.exists("mode.txt") else "default"
+is_stack = (np.abs(np.column_stack([p["u1"], p["u2"], p["u3"]])).max(axis=1) > 0.0)
+status = df.run_status.values.copy()
+for i in todo:
+    mh = int(hashlib.md5(np.round(d[i], 8).tobytes()).hexdigest()[:8], 16)
+    rh = int(hashlib.md5(np.round(df.loc[i, pnames].values.astype(float), 10).tobytes()).hexdigest()[:8], 16)
+    draw = np.random.default_rng(rh).uniform()
+    if mode == "default":
+        fail = draw < (0.8 if (mh % 6) == 0 else 0.05)
+    elif mode == "stack_fail":
+        fail = bool(is_stack[i])
+    else:
+        fail = False
+    if fail:
+        status[i] = -99
+        continue
+    for n, v in out.items():
+        df.loc[i, n] = v[i]
+    if (mode == "nan_stack") and is_stack[i] and (draw < 0.1):
+        df.loc[i, "c1"] = np.nan
+    if (mode == "outlier") and is_stack[i] and (draw < 0.03):
+        df.loc[i, "c1"] = df.loc[i, "c1"] + 1000.0
+    status[i] = 1
+df["run_status"] = status
+rns.update(df)
+'''
+
+
+def _mg_build(t_d, overrides=None, mode="default", start_pop=True, log_dv=False):
+    if os.path.exists(t_d):
+        shutil.rmtree(t_d)
+    os.makedirs(t_d)
+    pnames = ["d1", "d2", "d3", "d4", "f1", "f2", "u1", "u2", "u3"]
+    onames = ["obj1", "obj2", "c1", "fchk"]
+    with open(os.path.join(t_d, "par.tpl"), "w") as f:
+        f.write("ptf ~\n")
+        for n in pnames:
+            f.write("{0} ~  {0}   ~\n".format(n))
+    with open(os.path.join(t_d, "obs.ins"), "w") as f:
+        f.write("pif ~\n")
+        for n in onames:
+            f.write("l1 w !{0}!\n".format(n))
+    with open(os.path.join(t_d, "obs.dat"), "w") as f:
+        for n in onames:
+            f.write("{0} 0.0\n".format(n))
+    with open(os.path.join(t_d, "model.py"), "w") as f:
+        f.write(_mg_model_source())
+    with open(os.path.join(t_d, "mode.txt"), "w") as f:
+        f.write(mode + "\n")
+    pst = pyemu.Pst.from_io_files(os.path.join(t_d, "par.tpl"), os.path.join(t_d, "par.dat"),
+                                  os.path.join(t_d, "obs.ins"), os.path.join(t_d, "obs.dat"), pst_path=".")
+    par = pst.parameter_data
+    par.loc[:, "partrans"] = "none"
+    par.loc[:, "parval1"] = 0.5
+    par.loc[:, "parlbnd"] = 0.0
+    par.loc[:, "parubnd"] = 1.0
+    par.loc[["d1", "d2", "d3", "d4"], "pargp"] = "decvars"
+    par.loc[["f1", "f2"], "partrans"] = "fixed"
+    par.loc["f1", "parval1"] = 0.3
+    par.loc["f2", "parval1"] = 2.0
+    par.loc["f2", "parubnd"] = 5.0
+    par.loc[["f1", "f2"], "pargp"] = "fixedgp"
+    par.loc[["u1", "u2", "u3"], "pargp"] = "unc"
+    par.loc[["u1", "u2", "u3"], "parval1"] = 0.0
+    par.loc[["u1", "u2", "u3"], "parlbnd"] = -1.0
+    par.loc[["u1", "u2", "u3"], "parubnd"] = 1.0
+    if log_dv:
+        # one log-transformed dec var, to check the values that go into the stack runs are
+        # in control file space
+        par.loc["d1", "partrans"] = "log"
+        par.loc["d1", "parlbnd"] = 0.01
+    obs = pst.observation_data
+    obs.loc[:, "weight"] = 0.0
+    obs.loc[["obj1", "obj2"], "obgnme"] = "less_than_obj"
+    obs.loc[["obj1", "obj2"], "weight"] = 1.0
+    obs.loc["c1", "obgnme"] = "less_than_c"
+    obs.loc["c1", "obsval"] = 1.5
+    obs.loc["c1", "weight"] = 1.0
+    pst.model_command = ["python model.py"]
+    pst.control_data.noptmax = 3
+    pst.pestpp_options = {}
+    pst.pestpp_options["mou_objectives"] = "obj1,obj2"
+    pst.pestpp_options["opt_dec_var_groups"] = "decvars"
+    pst.pestpp_options["opt_risk"] = 0.95
+    pst.pestpp_options["opt_stack_size"] = 10
+    pst.pestpp_options["opt_chance_points"] = "all"
+    pst.pestpp_options["mou_population_size"] = 20
+    pst.pestpp_options["mou_use_multigen_population"] = True
+    pst.pestpp_options["save_binary"] = True
+    pst.pestpp_options["save_dense"] = True
+    pst.pestpp_options["random_seed"] = 42
+    # the starting population comes from a file that carries the fixed par columns, as a
+    # population written by an earlier run or another tool does.  that is what puts per-member
+    # fixed values into the population - when mou draws its own starting population there are
+    # none to lose
+    if start_pop:
+        dp = pyemu.ParameterEnsemble.from_uniform_draw(pst, num_reals=pst.pestpp_options["mou_population_size"])
+        dp.loc[:, "f1"] = 0.3
+        dp.loc[:, "f2"] = 2.0
+        # the uncertain pars at their control file values: only the stack runs move them, and
+        # the model tells stack runs from population runs that way
+        dp.loc[:, ["u1", "u2", "u3"]] = 0.0
+        dp.to_csv(os.path.join(t_d, "start_pop.csv"))
+        pst.pestpp_options["mou_dv_population_file"] = "start_pop.csv"
+    if overrides is not None:
+        pst.pestpp_options.update(overrides)
+    pst.write(os.path.join(t_d, "mg.pst"), version=2)
+    return pst
+
+
+def mou_multigen_fixed_chance_test(_exe_path=None):
+    """chance constraints + mou_use_multigen_population + fixed pars + failed stack runs.
+
+    generation 1 rebuilds the population from the multi-generational maps; the members that
+    come back from earlier generations must still carry their fixed par values, or saving the
+    population throws 'FixedParInfo::get_real_fixed_values(): rname ... not in fixed_info'.
+    also checks the fixed values in the saved populations are the control file values."""
+    exe = _exe_path if _exe_path is not None else exe_path
+    m_d = os.path.join("mou_tests", "multigen_fixed_chance")
+    pst = _mg_build(m_d)
+    pyemu.os_utils.run("{0} mg.pst /e".format(exe), cwd=m_d)
+
+    rec = open(os.path.join(m_d, "mg.rec")).read()
+    assert "starting generation  {0}".format(pst.control_data.noptmax) in rec, \
+        "mou did not reach generation {0}".format(pst.control_data.noptmax)
+    # the failure setup has to actually drop some members from the chance calcs, or this
+    # test is not exercising what it is meant to
+    assert ("stack runs survived" in rec) or ("all stack runs failed" in rec), \
+        "no members were dropped from the chance calcs - the failure setup is not working"
+    # every saved dv population carries the fixed pars at their control file values
+    nchk = 0
+    for fn in os.listdir(m_d):
+        if fn.endswith("dv_pop.bin"):
+            dp = pyemu.ParameterEnsemble.from_binary(pst=pst, filename=os.path.join(m_d, fn))
+            dp.columns = dp.columns.str.lower()
+            assert "f1" in dp.columns and "f2" in dp.columns, fn + " is missing the fixed pars"
+            assert np.allclose(dp.f1.values, 0.3) and np.allclose(dp.f2.values, 2.0), \
+                fn + ": fixed par values changed"
+            nchk += 1
+    assert nchk > 0, "no dv populations were saved"
+
+
+# ------------------------------------------------------------------------------------------
+#  the stack (chance) code: problems found in it, each shown first with the same small /e
+#  problem and then fixed - parents lost with chance constraints, a crash when every stack is
+#  dropped, stack files trimmed one row short, nan stack outputs, restarts from nested stacks,
+#  the 'all' stdev summary, a log-transformed dec var with pso.  a test still marked
+#  xfail(strict=True) is a problem not fixed yet: it runs every time without turning ci red,
+#  and the strict mark makes it fail once the problem is fixed, so the mark comes off with it.
+# ------------------------------------------------------------------------------------------
+
+def _mg_run(m_d, _exe_path=None):
+    """run pestpp-mou /e in m_d, return (return code, screen output, rec text)"""
+    import subprocess
+    exe = os.path.abspath(_exe_path if _exe_path is not None else os.path.join(m_d, exe_path))
+    if not os.path.exists(exe):
+        exe = os.path.abspath(_exe_path if _exe_path is not None else exe_path)
+    p = subprocess.run([exe, "mg.pst", "/e"], cwd=m_d, capture_output=True, text=True)
+    rec_f = os.path.join(m_d, "mg.rec")
+    rec = open(rec_f).read() if os.path.exists(rec_f) else ""
+    return p.returncode, p.stdout + p.stderr, rec
+
+
+def mou_chance_keeps_parents_test(_exe_path=None):
+    m_d = os.path.join("mou_tests", "stack_keeps_parents")
+    pst = _mg_build(m_d, overrides={"mou_use_multigen_population": False}, mode="nofail")
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    assert rc == 0, out[-2000:]
+    sizes = [int(l.split()[-1]) for l in rec.splitlines() if "combined parent-child populations of size" in l]
+    assert len(sizes) > 0, "no parent-child dominance sort found in the rec file"
+    npop = pst.pestpp_options["mou_population_size"]
+    # parents plus children is more than the children alone
+    assert all(s > npop for s in sizes), "parent-child sort sizes {0}: children only".format(sizes)
+    # and the saved chance dv and obs populations hold the same members (parents included)
+    for g in ["", ".1"]:
+        fdv = os.path.join(m_d, "mg{0}.chance.dv_pop.bin".format(g))
+        fop = os.path.join(m_d, "mg{0}.chance.obs_pop.bin".format(g))
+        if not os.path.exists(fop):
+            continue
+        dv_names = pyemu.Matrix.from_binary(fdv).row_names
+        op_names = pyemu.Matrix.from_binary(fop).row_names
+        assert sorted(dv_names) == sorted(op_names), \
+            "{0}: chance dv population has {1} members, chance obs population {2}".format(g, len(dv_names), len(op_names))
+
+
+def mou_all_stacks_fail_test(_exe_path=None):
+    m_d = os.path.join("mou_tests", "stack_all_fail")
+    _mg_build(m_d, overrides={"opt_stack_size": 4}, mode="stack_fail")
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    # it can stop with an error, but it has to be a clean stop that says why
+    assert rc >= 0, "pestpp-mou was killed by signal {0}".format(-rc)
+    if rc != 0:
+        assert "stack" in out.lower(), "stopped without saying the stacks are the problem:\n" + out[-2000:]
+        # and the reason has to be in the rec file, not only on the screen
+        assert "Error condition prevents further execution" in rec, "the error is not in the rec file"
+
+
+def mou_par_stack_trim_test(_exe_path=None):
+    m_d = os.path.join("mou_tests", "stack_trim")
+    pst = _mg_build(m_d, overrides={"opt_par_stack": "par_stack.csv", "mou_use_multigen_population": False},
+                    mode="nofail")
+    pe = pyemu.ParameterEnsemble.from_gaussian_draw(pst, num_reals=12)
+    pe.to_csv(os.path.join(m_d, "par_stack.csv"))
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    assert rc == 0, out[-2000:]
+    dropped = [l for l in rec.splitlines() if "from par stack b/c of ++opt_stack_size" in l]
+    assert len(dropped) == 1, "no stack trim reported"
+    n = int(dropped[0].split()[1].replace("realizations", ""))
+    assert n == 12 - pst.pestpp_options["opt_stack_size"], "dropped {0} of 12 rows to get a stack of {1}".format(
+        n, pst.pestpp_options["opt_stack_size"])
+
+
+def mou_stack_nan_test(_exe_path=None):
+    m_d = os.path.join("mou_tests", "stack_nan")
+    pst = _mg_build(m_d, overrides={"mou_use_multigen_population": False}, mode="nan_stack")
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    assert rc == 0, out[-2000:]
+    # the risk-shifted constraint values for the population must be real numbers
+    shifted = [f for f in os.listdir(m_d) if "chance" in f and f.endswith("obs_pop.bin")]
+    assert len(shifted) > 0, "no chance-shifted obs population saved"
+    for fn in shifted:
+        op = pyemu.ObservationEnsemble.from_binary(pst=pst, filename=os.path.join(m_d, fn))
+        op.columns = op.columns.str.lower()
+        assert np.isfinite(op.c1.values).all(), fn + " has nan in the chance-shifted constraint"
+
+
+_MG_CSV = {"save_binary": False, "save_dense": False, "mou_use_multigen_population": False}
+
+
+def _mg_restart(name, edit, log_dv=False, extra=None, _exe_path=None):
+    """a one-generation base run that writes the gen 0 nested stacks as csv, then a restart
+    from (edited) copies of them with opt_chance_points all.  edit(par_df, obs_df) returns the
+    two stacks to restart from.  returns (restart dir, pst, return code, screen output, rec)"""
+    b_d = os.path.join("mou_tests", name + "_base")
+    pst = _mg_build(b_d, overrides=dict(_MG_CSV), mode="nofail", log_dv=log_dv)
+    pst.control_data.noptmax = 1
+    pst.write(os.path.join(b_d, "mg.pst"), version=2)
+    rc, out, rec = _mg_run(b_d, _exe_path)
+    assert rc == 0, "base run failed:\n" + out[-2000:]
+    pp = pd.read_csv(os.path.join(b_d, "mg.0.nested.par_stack.csv"), index_col=0)
+    oo = pd.read_csv(os.path.join(b_d, "mg.0.nested.obs_stack.csv"), index_col=0)
+    pp, oo = edit(pp, oo)
+    m_d = os.path.join("mou_tests", name)
+    opts = dict(_MG_CSV)
+    opts.update({"opt_par_stack": "nested_par.csv", "opt_obs_stack": "nested_obs.csv"})
+    if extra is not None:
+        opts.update(extra)
+    pst = _mg_build(m_d, overrides=opts, mode="nofail", log_dv=log_dv)
+    pst.control_data.noptmax = 1
+    pst.write(os.path.join(m_d, "mg.pst"), version=2)
+    pp.to_csv(os.path.join(m_d, "nested_par.csv"))
+    oo.to_csv(os.path.join(m_d, "nested_obs.csv"))
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    return m_d, pst, rc, out, rec
+
+
+def _mg_member(n):
+    return n.split("||")[1]
+
+
+def mou_restart_member_missing_from_par_stack_test(_exe_path=None):
+    gone = []
+
+    def edit(pp, oo):
+        m = _mg_member(oo.index[0])
+        gone.append(m)
+        return pp.loc[[n for n in pp.index if _mg_member(n) != m]], oo
+    m_d, pst, rc, out, rec = _mg_restart("stack_restart_missing_in_par", edit, _exe_path=_exe_path)
+    # it carries on without that member, and says which member it left out
+    assert rc == 0, "the restart stopped:\n" + out[-1500:]
+    warn = [l for l in rec.splitlines() if "nested" in l and "not using their stacks" in l]
+    assert len(warn) == 1 and (" " + gone[0] + " ") in (warn[0] + " "), \
+        "no warning naming member '{0}': {1}".format(gone[0], warn)
+
+
+def mou_restart_member_missing_from_obs_stack_test(_exe_path=None):
+    gone = []
+
+    def edit(pp, oo):
+        m = _mg_member(oo.index[-1])
+        gone.append(m)
+        return pp, oo.loc[[n for n in oo.index if _mg_member(n) != m]]
+    m_d, pst, rc, out, rec = _mg_restart("stack_restart_missing_in_obs", edit, _exe_path=_exe_path)
+    # it carries on without that member, and says which member it left out
+    assert rc == 0, "the restart stopped:\n" + out[-1500:]
+    warn = [l for l in rec.splitlines() if "nested" in l and "not using their stacks" in l]
+    assert len(warn) == 1 and (" " + gone[0] + " ") in (warn[0] + " "), \
+        "no warning naming member '{0}': {1}".format(gone[0], warn)
+
+
+def mou_restart_stack_rows_not_grouped_test(_exe_path=None):
+    def edit(pp, oo):
+        def order(df):
+            return sorted(df.index, key=lambda n: (n.split("||")[0], _mg_member(n)))
+        return pp.loc[order(pp)], oo.loc[order(oo)]
+    m_d, pst, rc, out, rec = _mg_restart("stack_restart_interleaved", edit, _exe_path=_exe_path)
+    assert rc == 0, "the same stack rows in a different order stopped the run:\n" + out[-1500:]
+
+
+def mou_restart_log_dec_var_stack_test(_exe_path=None):
+    m_d, pst, rc, out, rec = _mg_restart("stack_restart_logdv", lambda a, b: (a, b), log_dv=True,
+                                         extra={"opt_recalc_chance_every": 1}, _exe_path=_exe_path)
+    assert rc == 0, out[-1500:]
+    st = pd.read_csv(os.path.join(m_d, "mg.1.nested.par_stack.csv"), index_col=0)
+    st.columns = st.columns.str.lower()
+    dp = pd.read_csv(os.path.join(m_d, "mg.1.dv_pop.csv"), index_col=0)
+    dp.columns = dp.columns.str.lower()
+    run_d1 = st.groupby(st.index.map(_mg_member)).d1.first()
+    common = [m for m in run_d1.index if m in dp.index]
+    assert len(common) > 0, "no stacked members found in the generation 1 population"
+    diff = (run_d1.loc[common] - dp.loc[common, "d1"]).abs()
+    assert diff.max() < 1.0e-6, "stack runs used d1 values {0} for members whose d1 is {1}".format(
+        sorted(set(run_d1.loc[common].round(6))), sorted(set(dp.loc[common, "d1"].round(6)))[:5])
+
+
+def mou_stack_stdev_summary_test(_exe_path=None):
+    m_d = os.path.join("mou_tests", "stack_stdev_summary")
+    pst = _mg_build(m_d, overrides=dict(_MG_CSV), mode="nofail")
+    pst.control_data.noptmax = 1
+    pst.write(os.path.join(m_d, "mg.pst"), version=2)
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    assert rc == 0, out[-1500:]
+    ns = pd.read_csv(os.path.join(m_d, "mg.0.nested.obs_stack.csv"), index_col=0)
+    ns.columns = ns.columns.str.lower()
+    # the per-member stack stdev the same way pest++ computes it (divided by n)
+    st = ns.groupby(ns.index.map(_mg_member)).c1.std(ddof=0)
+    lines = rec.splitlines()
+    row = None
+    for i, l in enumerate(lines):
+        if "constraint standard deviation summary" in l:
+            row = [x for x in lines[i + 2:i + 6] if x.strip().lower().startswith("c1")][0].split()
+            break
+    assert row is not None, "no stdev summary in the rec file"
+    count, mean, sd = int(row[1]), float(row[2]), float(row[3])
+    assert count == st.shape[0] and abs(mean - st.mean()) < 1.0e-5 * max(1.0, abs(mean)), \
+        "the summary does not match the saved stacks at all (count/mean): {0}".format(row)
+    want = st.std(ddof=1)
+    assert abs(sd - want) <= 0.05 * want, "summary stdev {0:.6g}, stdev of the members' stack stdevs {1:.6g}".format(sd, want)
+
+
+def mou_log_dec_var_spread_test(_exe_path=None):
+    """a log-transformed dec var has to stay spread out like any other, with pso and with de.
+
+    pso compared the population's values, which are in log10 space, against the control file
+    bounds; nearly every move of a log-transformed dec var was called out of bounds, and the
+    whole population ended up on its upper bound (20 of 20 after 2 generations, where the same
+    var without the log transform had 1 of 20 there).  de transformed its bounds and was fine."""
+    for gen in ["pso", "de"]:
+        m_d = os.path.join("mou_tests", "log_dec_var_spread_" + gen)
+        pst = _mg_build(m_d, overrides=dict(_MG_CSV, mou_generator=gen), mode="nofail", log_dv=True)
+        pst.control_data.noptmax = 4
+        pst.write(os.path.join(m_d, "mg.pst"), version=2)
+        rc, out, rec = _mg_run(m_d, _exe_path)
+        assert rc == 0, out[-1500:]
+        dp = pd.read_csv(os.path.join(m_d, "mg.4.dv_pop.csv"), index_col=0)
+        dp.columns = dp.columns.str.lower()
+        ub = pst.parameter_data.loc["d1", "parubnd"]
+        nup = int((dp.d1 >= ub - 1.0e-6).sum())
+        assert nup < dp.shape[0] / 2, "{0}: {1} of {2} members have d1 at its upper bound after 4 generations".format(
+            gen, nup, dp.shape[0])
+        # and the values stay inside the control file bounds
+        assert dp.d1.min() >= pst.parameter_data.loc["d1", "parlbnd"] - 1.0e-6 and dp.d1.max() <= ub + 1.0e-6, \
+            "{0}: d1 outside its bounds: {1}-{2}".format(gen, dp.d1.min(), dp.d1.max())

@@ -2595,6 +2595,16 @@ void CmdLine::startup_report(std::ostream &s, string start_string) {
 // end of namespace pest_utils
 }
 
+void pest_utils::report_fatal_error(const std::string& rec_filename, const std::string& what)
+{
+	cout << "Error condition prevents further execution: " << endl << what << endl;
+	if (rec_filename.size() == 0)
+		return;
+	ofstream frec(rec_filename, ios::app);
+	if (frec.good())
+		frec << endl << "Error condition prevents further execution: " << endl << what << endl;
+}
+
 bool pest_utils::run_command(const std::string& cmd_string,
 	pest_utils::thread_flag* terminate, bool should_echo, int sleep_ms)
 {

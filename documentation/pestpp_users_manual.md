@@ -2626,6 +2626,8 @@ All of the PEST++ tools also support an "external" run manager, which relies on 
 | pestpp-xxx case /e|
 |-------------------|
 
+**Warning: with the external run manager, PEST++ does not check the model outputs.** When a model output is read through an instruction file, a value that is not a number (“nan”) or is infinite (“inf”) cannot be read, so the run is counted as failed. With the external run manager the external scheme writes the output values straight into the run storage file and sets each run’s status, and the instruction files are not used to read them. A nan or inf written there is taken as a good model output and goes into the results like any other value – into phi, parameter upgrades, Jacobians, dominance sorting and so on – with no warning. The one exception is the stack runs for chance constraints in PESTPP-MOU, PESTPP-OPT and PESTPP-SQP: a stack run with a nan or inf for a constraint is treated as a failed run. Everywhere else, it is up to the external scheme to mark a run as failed (a run status of -99 with pyEMU’s `helpers.RunStor`) rather than write nan or inf for its outputs.
+
 ### <a id='s9-3-4' />5.3.4 Run Management Record File
 
 The PESTPP-XXX manager records all communications between it and its agents in a run management record file. This file is named *case.rmr* where *case* is the filename base of the PEST control file. Each agent writes all information related to communications with the manager to the *panther_agent.rec* file in its local working folder.

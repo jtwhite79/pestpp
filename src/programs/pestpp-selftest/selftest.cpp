@@ -24,6 +24,9 @@
 #include <limits>
 #include <filesystem>
 #include <functional>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "../../libs/pestpp_common/Localizer.h"
 #include "../../libs/pestpp_common/SVDPackage.h"
 #include "../../libs/run_managers/yamr/RunManagerPanther.h"
@@ -6377,6 +6380,580 @@ static void on_signal(int sig)
     raise(sig);
 }
 
+// ---- mahalanobis pdc by obs group (MahaPdc.h) -------------------------------------------
+
+// brute force versions of the three things maha_group_distances computes, with every
+// covariance formed and inverted densely.  sim/noisy are nreals x nobs
+static void maha_dense(const Eigen::MatrixXd& sim, const Eigen::MatrixXd& noisy, const Eigen::VectorXd& obsval,
+    const Eigen::VectorXd& var, Eigen::VectorXd& data_d2, Eigen::VectorXd& ref_min, Eigen::VectorXd& z,
+    const Eigen::MatrixXd* pseudo_noise = nullptr)
+{
+    int N = sim.rows(), n = sim.cols();
+    Eigen::RowVectorXd mu = sim.colwise().mean();
+    Eigen::MatrixXd D = sim.rowwise() - mu;
+    Eigen::MatrixXd C = D.transpose() * D / double(N - 1);
+    C.diagonal() += var;
+    Eigen::MatrixXd Ci = C.inverse();
+    data_d2.resize(N);
+    for (int j = 0; j < N; j++)
+    {
+        Eigen::VectorXd r = (noisy.row(j) - sim.row(j)).transpose();
+        data_d2[j] = r.dot(Ci * r);
+    }
+    int jn = 0;
+    data_d2.minCoeff(&jn);
+    Eigen::VectorXd r = (noisy.row(jn) - sim.row(jn)).transpose();
+    Eigen::VectorXd cr = Ci * r;
+    z.resize(n);
+    for (int i = 0; i < n; i++)
+        z[i] = cr[i] / sqrt(Ci(i, i));
+    // pseudo-data k = s_k + e_k against s_j - e_j, k left out of the covariance
+    Eigen::MatrixXd E = noisy.rowwise() - obsval.transpose();
+    ref_min.resize(N);
+    for (int k = 0; k < N; k++)
+    {
+        Eigen::MatrixXd others(N - 1, n);
+        int ii = 0;
+        for (int j = 0; j < N; j++)
+            if (j != k)
+                others.row(ii++) = sim.row(j);
+        Eigen::RowVectorXd mk = others.colwise().mean();
+        Eigen::MatrixXd Dk = others.rowwise() - mk;
+        Eigen::MatrixXd Ck = Dk.transpose() * Dk / double(N - 2);
+        Ck.diagonal() += var;
+        Eigen::MatrixXd Cki = Ck.inverse();
+        double mn = 1.0e300;
+        for (int j = 0; j < N; j++)
+        {
+            if (j == k)
+                continue;
+            Eigen::RowVectorXd ek = (pseudo_noise != nullptr) ? Eigen::RowVectorXd(pseudo_noise->row(k)) : Eigen::RowVectorXd(E.row(k));
+            Eigen::VectorXd rr = ((sim.row(k) + ek) - (sim.row(j) - E.row(j))).transpose();
+            mn = min(mn, rr.dot(Cki * rr));
+        }
+        ref_min[k] = mn;
+    }
+}
+
+// an ensemble with AR(1) correlation along the obs (full rank, so a truth drawn from it
+// has a part outside any N-member ensemble span), noise var sig^2, and the noisy obs
+// built around obsval = truth + measurement error
+static void maha_make_problem(std::mt19937& gen, int N, int n, double rho, double sig, double shift,
+    Eigen::MatrixXd& sim, Eigen::MatrixXd& noisy, Eigen::VectorXd& obsval, Eigen::VectorXd& var)
+{
+    std::normal_distribution<double> nd(0.0, 1.0);
+    auto draw = [&]()
+    {
+        Eigen::VectorXd x(n);
+        x[0] = nd(gen);
+        for (int i = 1; i < n; i++)
+            x[i] = rho * x[i - 1] + sqrt(1.0 - rho * rho) * nd(gen);
+        return x;
+    };
+    sim.resize(N, n);
+    for (int j = 0; j < N; j++)
+        sim.row(j) = draw().transpose();
+    obsval = draw();
+    var = Eigen::VectorXd::Constant(n, sig * sig);
+    for (int i = 0; i < n; i++)
+        obsval[i] += shift + sig * nd(gen);
+    noisy.resize(N, n);
+    for (int j = 0; j < N; j++)
+        for (int i = 0; i < n; i++)
+            noisy(j, i) = obsval[i] + sig * nd(gen);
+}
+
+static void test_maha_pdc_dense()
+{
+    cout << "[maha pdc: woodbury, leave-one-out and z match the dense calc]" << endl;
+    std::mt19937 gen(31);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    // fewer obs than reals, more obs than reals, one obs
+    // n <= N uses the n x n factor, n > N the woodbury one: 10 x 10 and 10 x 11 sit either side
+    vector<pair<int, int>> shapes{ {12, 7}, {8, 30}, {5, 1}, {10, 10}, {10, 11} };
+    for (auto& sh : shapes)
+    {
+        int N = sh.first, n = sh.second;
+        Eigen::MatrixXd sim(N, n), noisy(N, n);
+        Eigen::VectorXd obsval(n), var(n);
+        for (int i = 0; i < n; i++)
+        {
+            obsval[i] = 3.0 + nd(gen);
+            var[i] = 0.05 * (i + 1);
+        }
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < n; i++)
+            {
+                sim(j, i) = 3.0 + 1.5 * nd(gen) + (i > 0 ? 0.5 * sim(j, i - 1) : 0.0);
+                noisy(j, i) = obsval[i] + sqrt(var[i]) * nd(gen);
+            }
+        Eigen::VectorXd dd, rr, zz, wd, wr, wz;
+        maha_group_distances(sim, noisy, obsval, var, dd, rr, zz, true, true);
+        maha_dense(sim, noisy, obsval, var, wd, wr, wz);
+        string tag = " (N=" + to_string(N) + ", n=" + to_string(n) + ")";
+        CHK((dd - wd).cwiseAbs().maxCoeff() < 1e-8 * max(1.0, wd.cwiseAbs().maxCoeff()), "data distances match dense" + tag);
+        CHK((rr - wr).cwiseAbs().maxCoeff() < 1e-8 * max(1.0, wr.cwiseAbs().maxCoeff()), "leave-one-out reference distances match dense" + tag);
+        CHK((zz - wz).cwiseAbs().maxCoeff() < 1e-8 * max(1.0, wz.cwiseAbs().maxCoeff()), "z matches dense leave-one-out" + tag);
+        // do_ref/do_z off leave the data distances the same
+        Eigen::VectorXd dd2, rr2, zz2;
+        maha_group_distances(sim, noisy, obsval, var, dd2, rr2, zz2, false, false);
+        CHK((dd2 - dd).cwiseAbs().maxCoeff() == 0.0, "data distances do not depend on do_ref/do_z" + tag);
+        // no noise in the noisy obs, pseudo-data measurement error supplied instead
+        Eigen::MatrixXd flat = Eigen::MatrixXd::Ones(N, 1) * obsval.transpose();
+        Eigen::MatrixXd pn(N, n);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < n; i++)
+                pn(j, i) = sqrt(var[i]) * nd(gen);
+        maha_group_distances(sim, flat, obsval, var, dd, rr, zz, true, true, &pn);
+        maha_dense(sim, flat, obsval, var, wd, wr, wz, &pn);
+        CHK((dd - wd).cwiseAbs().maxCoeff() < 1e-8 * max(1.0, wd.cwiseAbs().maxCoeff()) &&
+            (rr - wr).cwiseAbs().maxCoeff() < 1e-8 * max(1.0, wr.cwiseAbs().maxCoeff()), "no-noise obs with pseudo_noise match dense" + tag);
+    }
+    // a shift of all the values by a constant changes nothing (everything is centered)
+    {
+        Eigen::MatrixXd sim, noisy;
+        Eigen::VectorXd obsval, var;
+        maha_make_problem(gen, 10, 6, 0.8, 0.3, 0.0, sim, noisy, obsval, var);
+        Eigen::VectorXd d1, r1, z1, d2, r2, z2;
+        maha_group_distances(sim, noisy, obsval, var, d1, r1, z1, true, true);
+        maha_group_distances(sim.array() + 1.0e4, noisy.array() + 1.0e4, obsval.array() + 1.0e4, var, d2, r2, z2, true, true);
+        CHK((d1 - d2).cwiseAbs().maxCoeff() < 1e-6 && (r1 - r2).cwiseAbs().maxCoeff() < 1e-6, "a large common offset does not change the distances");
+    }
+    bool threw = false;
+    Eigen::MatrixXd a(5, 3), b(5, 2);
+    a.setRandom(); b.setRandom();
+    Eigen::VectorXd o3 = Eigen::VectorXd::Zero(3), v3 = Eigen::VectorXd::Ones(3), dd, rr, zz;
+    try { maha_group_distances(a, b, o3, v3, dd, rr, zz); } catch (...) { threw = true; }
+    CHK(threw, "sim and noisy of different shape throws");
+    threw = false;
+    Eigen::VectorXd vbad = v3; vbad[1] = 0.0;
+    try { maha_group_distances(a, a, o3, vbad, dd, rr, zz); } catch (...) { threw = true; }
+    CHK(threw, "a zero noise variance throws");
+    threw = false;
+    try { maha_group_distances(a.topRows(2), a.topRows(2), o3, v3, dd, rr, zz); } catch (...) { threw = true; }
+    CHK(threw, "fewer than 3 realizations throws");
+}
+
+static void test_maha_pdc_false_flag_rate()
+{
+    cout << "[maha pdc: consistent data are flagged about 1/(N+1) of the time]" << endl;
+    // consistent data are exchangeable with the realizations, so the data's nearest
+    // distance is the largest of N+1 about 1/(N+1) of the time.  more obs than reals and a
+    // full-rank prior, which is where leaving k out of the covariance matters.  a rate over
+    // many trials rather than one seed, so a different rng on another platform still passes
+    int N = 30, n = 60, ntrial = 300;
+    std::mt19937 gen(5);
+    int nflag = 0, nflag_sd = 0;
+    for (int t = 0; t < ntrial; t++)
+    {
+        Eigen::MatrixXd sim, noisy;
+        Eigen::VectorXd obsval, var;
+        maha_make_problem(gen, N, n, 0.9, 0.3, 0.0, sim, noisy, obsval, var);
+        if (maha_group_pdc(sim, noisy, obsval, var, -1.0).flagged)
+            nflag++;
+        if (maha_group_pdc(sim, noisy, obsval, var, 3.0).flagged)
+            nflag_sd++;
+    }
+    double rate = double(nflag) / ntrial;
+    cout << "  false flag rate " << rate << " (expect about " << 1.0 / (N + 1) << "), with sigma_dist 3: "
+         << double(nflag_sd) / ntrial << endl;
+    CHK(rate > 0.005 && rate < 0.08, "default cutoff false flag rate near 1/(N+1): " + to_string(rate));
+    CHK(nflag_sd <= nflag + 3, "sigma_dist 3 does not flag more than the whole-range cutoff");
+    // no noise in the noisy obs (ies_no_noise): with pseudo-data measurement error drawn from
+    // 1/w^2 the rate stays near 1/(N+1); without it the data, which do carry measurement
+    // error, look farther than the pseudo-data and get over-flagged
+    int nflag_nn = 0, nflag_nn_bare = 0;
+    for (int t = 0; t < ntrial; t++)
+    {
+        Eigen::MatrixXd sim, noisy;
+        Eigen::VectorXd obsval, var;
+        maha_make_problem(gen, N, n, 0.9, 0.7, 0.0, sim, noisy, obsval, var);
+        Eigen::MatrixXd flat = Eigen::MatrixXd::Ones(N, 1) * obsval.transpose();
+        Eigen::MatrixXd pn(N, n);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < n; i++)
+                pn(j, i) = 0.7 * draw_standard_normal(gen);
+        if (maha_group_pdc(sim, flat, obsval, var, -1.0, 4, &pn).flagged)
+            nflag_nn++;
+        if (maha_group_pdc(sim, flat, obsval, var, -1.0).flagged)
+            nflag_nn_bare++;
+    }
+    double rate_nn = double(nflag_nn) / ntrial;
+    cout << "  no-noise obs: false flag rate " << rate_nn << " with pseudo-data noise, "
+         << double(nflag_nn_bare) / ntrial << " without" << endl;
+    CHK(rate_nn > 0.005 && rate_nn < 0.08, "no-noise obs with pseudo-data noise: rate near 1/(N+1): " + to_string(rate_nn));
+    // a real shift is caught.  the per-realization distance has a floor of about 2*nobs,
+    // so a shift along one strongly correlated direction is diluted: a dense numpy check of
+    // this problem gives 90% at 4 sd, 100% at 6 and 8 sd (100 trials each).  8 sd is
+    // tested so a different rng stream on another platform still passes
+    int nshift = 0;
+    for (int t = 0; t < 50; t++)
+    {
+        Eigen::MatrixXd sim, noisy;
+        Eigen::VectorXd obsval, var;
+        maha_make_problem(gen, N, n, 0.9, 0.3, 8.0, sim, noisy, obsval, var);
+        if (maha_group_pdc(sim, noisy, obsval, var, -1.0).flagged)
+            nshift++;
+    }
+    CHK(nshift == 50, "an 8 sd shift of the whole group is always flagged: " + to_string(nshift) + "/50");
+}
+
+static void test_maha_pdc_attribution()
+{
+    cout << "[maha pdc: pattern conflicts and greedy naming of obs]" << endl;
+    std::mt19937 gen(17);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    int N = 100;
+    // o0 and o1 always move together in the prior; observed at +1.5 and -1.5, each well
+    // inside its own simulated range, but no realization can do both.  o2..o4 are
+    // independent and observed near the middle
+    int n = 5;
+    double sig = 0.05;
+    Eigen::MatrixXd sim(N, n), noisy(N, n);
+    Eigen::VectorXd obsval(n), var = Eigen::VectorXd::Constant(n, sig * sig);
+    obsval << 1.5, -1.5, 0.1, -0.2, 0.0;
+    for (int j = 0; j < N; j++)
+    {
+        double x = nd(gen);
+        sim(j, 0) = x;
+        sim(j, 1) = x + 0.01 * nd(gen);
+        for (int i = 2; i < n; i++)
+            sim(j, i) = nd(gen);
+        for (int i = 0; i < n; i++)
+            noisy(j, i) = obsval[i] + sig * nd(gen);
+    }
+    bool inside = true;
+    for (int i = 0; i < 2; i++)
+        inside = inside && (obsval[i] > sim.col(i).minCoeff()) && (obsval[i] < sim.col(i).maxCoeff());
+    CHK(inside, "each obs of the pair is inside its own simulated range (the per-obs check passes it)");
+    MahaGroupResult r = maha_group_pdc(sim, noisy, obsval, var, -1.0);
+    CHK(r.flagged, "the pair conflict is flagged");
+    CHK(r.conflict_idx.size() == 1, "greedy removal names one obs: " + to_string(r.conflict_idx.size()));
+    CHK(r.conflict_idx.size() > 0 && r.conflict_idx[0] < 2, "the named obs is one of the pair");
+    CHK(r.resolved, "the group is consistent once it is removed");
+
+    // one obs far outside everything: named, and only it
+    {
+        Eigen::VectorXd ov = obsval;
+        ov << 0.2, 0.2, 0.1, 8.0, 0.0;
+        Eigen::MatrixXd nz(N, n);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < n; i++)
+                nz(j, i) = ov[i] + sig * nd(gen);
+        MahaGroupResult r1 = maha_group_pdc(sim, nz, ov, var, -1.0);
+        CHK(r1.flagged && r1.conflict_idx.size() == 1 && r1.conflict_idx[0] == 3, "a single outlying obs is the one named");
+    }
+    // the whole group biased: flagged, resolved, and the doubling keeps the steps few
+    {
+        int nb = 20;
+        Eigen::MatrixXd sb, nb_, dummy;
+        Eigen::VectorXd ob, vb;
+        maha_make_problem(gen, N, nb, 0.0, 0.3, 6.0, sb, nb_, ob, vb);
+        MahaGroupResult rb = maha_group_pdc(sb, nb_, ob, vb, -1.0);
+        int steps = rb.conflict_step.size() > 0 ? rb.conflict_step.back() + 1 : 0;
+        CHK(rb.flagged && rb.resolved, "a biased group is flagged and resolved by removal");
+        CHK(steps <= 6, "doubling keeps the greedy steps to about log2(nobs): " + to_string(steps));
+        cout << "  biased group: " << rb.conflict_idx.size() << " of " << nb << " named in " << steps << " steps" << endl;
+    }
+    // too few reals and no obs are skipped, not thrown
+    MahaGroupResult rs = maha_group_pdc(sim.topRows(3), noisy.topRows(3), obsval, var, -1.0);
+    CHK(rs.skipped && !rs.flagged, "fewer than min_reals realizations is skipped");
+    MahaGroupResult r0 = maha_group_pdc(Eigen::MatrixXd(N, 0), Eigen::MatrixXd(N, 0), Eigen::VectorXd(0), Eigen::VectorXd(0), -1.0);
+    CHK(r0.skipped, "a group with no obs is skipped");
+}
+
+// ies_no_noise with an obs+noise ensemble that is obsval plus round off (as freyberg's
+// was: spread of 5e-13 on values near 3850).  the round off must not be taken for a
+// noise variance - that made the factor fail.  the result has to match a flat ensemble
+static void test_maha_pdc_no_noise_roundoff()
+{
+    cout << "[maha pdc: ies_no_noise with round off in the obs+noise ensemble]" << endl;
+    struct TestPest : public Pest { using Pest::tokens_to_obs_rec; };
+    TestPest p;
+    p.set_defaults();
+    p.get_pestpp_options_ptr()->set_ies_no_noise(true);
+    ofstream f_rec("selftest_maha_roundoff.rec");
+    int N = 10, n = 14;
+    vector<string> onames;
+    Eigen::VectorXd ov(n);
+    for (int i = 0; i < n; i++)
+    {
+        onames.push_back("O" + to_string(i));
+        ov[i] = 3850.0 + 10.0 * i;
+        p.tokens_to_obs_rec(f_rec, vector<string>{onames[i], to_string(ov[i]), "0.5", (i == 0) ? "flux" : "head"});
+    }
+    std::mt19937 gen(9);
+    Eigen::MatrixXd sim(N, n), flat(N, n), rough(N, n);
+    for (int j = 0; j < N; j++)
+        for (int i = 0; i < n; i++)
+        {
+            sim(j, i) = ov[i] + 2.0 * draw_standard_normal(gen);
+            flat(j, i) = ov[i];
+            rough(j, i) = ov[i] * (1.0 + 1.0e-16 * draw_standard_normal(gen)) + 1.0e-13 * draw_standard_normal(gen);
+        }
+    vector<string> rnames;
+    for (int j = 0; j < N; j++)
+        rnames.push_back("r" + to_string(j));
+    std::mt19937 rgen(1);
+    FileManager fm;
+    Eigen::MatrixXd pm = Eigen::MatrixXd::Ones(N, 1);
+    vector<string> pnames{ "P0" };
+    ParameterEnsemble pe_base(&p, &rgen, pm, rnames, pnames);
+    Covariance parcov;
+    ObservationEnsemble oe(&p, &rgen, sim, rnames, onames);
+    ObservationEnsemble base_flat(&p, &rgen, flat, rnames, onames);
+    ObservationEnsemble base_rough(&p, &rgen, rough, rnames, onames);
+    L2PhiHandler ph_flat(&p, &fm, &base_flat, &pe_base, &parcov, false);
+    L2PhiHandler ph_rough(&p, &fm, &base_rough, &pe_base, &parcov, false);
+    bool threw = false;
+    vector<MahaGroupResult> rf, rr;
+    try
+    {
+        ph_flat.detect_maha_group_conflict(oe, "");
+        rf = ph_flat.get_maha_results();
+        ph_rough.detect_maha_group_conflict(oe, "");
+        rr = ph_rough.get_maha_results();
+    }
+    catch (exception& e)
+    {
+        threw = true;
+        cout << "  threw: " << e.what() << endl;
+    }
+    CHK(!threw, "round off in the obs+noise ensemble does not make the check throw");
+    bool same = (!threw) && (rf.size() == 2) && (rr.size() == 2);
+    for (int g = 0; same && g < 2; g++)
+        same = ((rf[g].data_d2 - rr[g].data_d2).cwiseAbs().maxCoeff() < 1e-6) &&
+               ((rf[g].ref_min_d2 - rr[g].ref_min_d2).cwiseAbs().maxCoeff() < 1e-6);
+    CHK(same, "round off gives the same distances as a flat obs+noise ensemble");
+    f_rec.close();
+    remove("selftest_maha_roundoff.rec");
+}
+
+// a whole ies startup with the check on: two obs that move together but are observed
+// apart (g1), and a consistent obs (g2).  the per-obs check passes g1, the mahalanobis
+// check names one obs of it, and ies_drop_conflicts drops what it names
+static void maha_run_ies(const string& name, bool drop, bool use_maha, vector<string>& rows_g, vector<string>& rows_o,
+    double& w_o1, double& w_o2, double& w_o3, string& pdc_csv)
+{
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p1);
+        obs.update_rec("O3", p2);
+    };
+    {
+        ofstream f(name + ".obs_data.csv");
+        f << "obsnme,obsval,weight,obgnme" << endl
+          << "o1,2.5,20.0,g1" << endl
+          << "o2,-1.5,20.0,g1" << endl
+          << "o3,0.5,20.0,g2" << endl;
+    }
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 3 1 0 2" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "p1 none relative 0.5 -5.0 5.0 pg 1.0 0.0 1" << endl
+          << "p2 none relative 0.5 -5.0 5.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "g1" << endl
+          << "g2" << endl
+          << "* observation data external" << endl
+          << name << ".obs_data.csv" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++ies_num_reals(100)" << endl
+          << "++ies_pdc_maha(" << (use_maha ? "true" : "false") << ")" << endl
+          << "++ies_drop_conflicts(" << (drop ? "true" : "false") << ")" << endl;
+    }
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        StructNoiseProbe ies(p, fm, ofw, &pfm, &rm);
+        ies.initialize();
+        w_o1 = p.get_ctl_observation_info().get_weight("O1");
+        w_o2 = p.get_ctl_observation_info().get_weight("O2");
+        w_o3 = p.get_ctl_observation_info().get_weight("O3");
+        // reinflation does not go through end_iteration; the check has to run there too
+        ies.bump_iter();
+        ies.reinflate_par_ensemble(1.0, 0, 0, 0.0);
+    }
+    catch (exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, string("ies startup with ies_pdc_maha threw: ") + e.what());
+        return;
+    }
+    cout.rdbuf(old);
+    auto read_rows = [](const string& fname)
+    {
+        vector<string> rows;
+        ifstream f(fname);
+        string line;
+        getline(f, line);
+        while (getline(f, line))
+            if (line.size() > 0)
+                rows.push_back(line);
+        return rows;
+    };
+    rows_g = read_rows(name + ".0.pdc_maha.csv");
+    rows_o = read_rows(name + ".0.pdc_maha_conflict.csv");
+    vector<string> pdc = read_rows(name + ".0.pdc.csv");
+    pdc_csv = "";
+    for (auto& r : pdc) pdc_csv += r + ";";
+}
+
+static void test_maha_pdc_ies()
+{
+    cout << "[maha pdc: ies startup reports, names and (optionally) drops]" << endl;
+    vector<string> rows_g, rows_o;
+    double w1, w2, w3;
+    string pdc;
+    PO dflt;
+    dflt.set_defaults();
+    CHK(!dflt.get_ies_pdc_maha(), "ies_pdc_maha is off by default");
+    maha_run_ies("selftest_maha_pdc", false, true, rows_g, rows_o, w1, w2, w3, pdc);
+    CHK(rows_g.size() == 2, "one group row each for g1 and g2: " + to_string(rows_g.size()));
+    auto flagged = [](const string& row)
+    {
+        vector<string> tok;
+        pest_utils::tokenize(row, tok, ",", false);
+        return tok.size() > 11 && tok[11] == "1";
+    };
+    CHK(rows_g.size() == 2 && rows_g[0].rfind("g1,", 0) == 0 && flagged(rows_g[0]), "g1 is flagged");
+    CHK(rows_g.size() == 2 && rows_g[1].rfind("g2,", 0) == 0 && !flagged(rows_g[1]), "g2 is not flagged");
+    CHK(rows_o.size() == 1 && (rows_o[0].rfind("o1,", 0) == 0 || rows_o[0].rfind("o2,", 0) == 0), "one obs of the g1 pair is named");
+    CHK(pdc.find("o1,") == string::npos && pdc.find("o2,") == string::npos, "the per-obs check does not list the pair");
+    CHK(w1 > 0.0 && w2 > 0.0 && w3 > 0.0, "without ies_drop_conflicts nothing is zero weighted");
+    CHK(std::filesystem::exists("selftest_maha_pdc.1.pdc_maha.csv"), "the check runs at reinflation (selftest_maha_pdc.1.pdc_maha.csv)");
+
+    vector<string> rows_g2, rows_o2;
+    maha_run_ies("selftest_maha_pdc_drop", true, true, rows_g2, rows_o2, w1, w2, w3, pdc);
+    CHK(((w1 == 0.0) != (w2 == 0.0)) && (w3 > 0.0), "ies_drop_conflicts zero weights the one named obs and only it");
+
+    // turned off: no files, and ies_drop_conflicts drops only what the per-obs check finds
+    vector<string> rows_g3, rows_o3;
+    remove("selftest_maha_pdc_off.0.pdc_maha.csv");
+    maha_run_ies("selftest_maha_pdc_off", true, false, rows_g3, rows_o3, w1, w2, w3, pdc);
+    CHK(!std::filesystem::exists("selftest_maha_pdc_off.0.pdc_maha.csv") && !std::filesystem::exists("selftest_maha_pdc_off.1.pdc_maha.csv"),
+        "ies_pdc_maha(false) writes no mahalanobis files, at startup or reinflation");
+    CHK(w1 > 0.0 && w2 > 0.0 && w3 > 0.0, "ies_pdc_maha(false) with ies_drop_conflicts drops nothing here");
+}
+
+// TEMP profiling sweep - not a test.  runs only when PESTPP_SELFTEST_MAHA_PROFILE is set
+// in the environment, since the big cases take minutes
+static void test_maha_pdc_profile_temp()
+{
+    if (getenv("PESTPP_SELFTEST_MAHA_PROFILE") == nullptr)
+    {
+        cout << "[maha pdc profile: skipped, set PESTPP_SELFTEST_MAHA_PROFILE to run]" << endl;
+        return;
+    }
+    cout << "[maha pdc profile: wall time of detect_maha_group_conflict by nobs, nnz obs and reals]" << endl;
+    ofstream pcsv("selftest_maha_profile.csv");
+    pcsv << "nreals,nobs,nnz_obs,ngroups,pdc_sec,maha_sec,num_flagged_groups,num_obs_named,num_woodbury_groups" << endl;
+    int ngroups = 10;
+    struct Case { int N; int nobs; };
+    vector<Case> cases{ {100, 2000}, {100, 20000}, {100, 100000}, {300, 2000}, {300, 20000}, {300, 100000},
+        {1000, 2000}, {1000, 20000}, {1000, 100000}, {2000, 2000}, {2000, 20000}, {5000, 2000}, {5000, 20000} };
+    vector<double> nnz_fracs{ 0.1, 0.5, 1.0 };
+    printf("  %6s %7s %7s %9s %9s %6s %6s %8s\n", "nreals", "nobs", "nnz", "pdc_s", "maha_s", "flag_g", "named", "woodbury");
+    for (auto& cs : cases)
+    {
+        for (double frac : nnz_fracs)
+        {
+            struct TestPest : public Pest { using Pest::tokens_to_obs_rec; };
+            TestPest p;
+            p.set_defaults();
+            ofstream f_rec("selftest_maha_profile.rec");
+            vector<string> onames;
+            int nnz = int(frac * cs.nobs);
+            std::mt19937 gen(cs.nobs + cs.N);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            // obs spread over the groups round robin; the first nnz are weighted.  group
+            // g0 observed 5 sd off so one group takes the greedy path
+            Eigen::VectorXd obsval(cs.nobs);
+            for (int i = 0; i < cs.nobs; i++)
+            {
+                string on = "o" + to_string(i);
+                int g = i % ngroups;
+                obsval[i] = (g == 0) ? 5.0 : 0.3 * nd(gen);
+                p.tokens_to_obs_rec(f_rec, vector<string>{on, to_string(obsval[i]), (i < nnz) ? "3.0" : "0.0", "g" + to_string(g)});
+                onames.push_back(on);
+            }
+            Eigen::MatrixXd sim(cs.N, cs.nobs), noisy(cs.N, cs.nobs);
+            for (int j = 0; j < cs.N; j++)
+                for (int i = 0; i < cs.nobs; i++)
+                {
+                    sim(j, i) = nd(gen);
+                    noisy(j, i) = obsval[i] + (1.0 / 3.0) * nd(gen);
+                }
+            vector<string> rnames;
+            for (int j = 0; j < cs.N; j++)
+                rnames.push_back("r" + to_string(j));
+            std::mt19937 rgen(1);
+            FileManager fm;
+            ObservationEnsemble oe_base(&p, &rgen, noisy, rnames, onames);
+            ObservationEnsemble oe(&p, &rgen, sim, rnames, onames);
+            Eigen::MatrixXd pm = Eigen::MatrixXd::Ones(cs.N, 1);
+            vector<string> pnames{ "P0" };
+            ParameterEnsemble pe_base(&p, &rgen, pm, rnames, pnames);
+            Covariance parcov;
+            L2PhiHandler ph(&p, &fm, &oe_base, &pe_base, &parcov, false);
+            auto t0 = chrono::steady_clock::now();
+            ph.detect_simulation_data_conflict(oe, "");
+            double pdc_sec = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
+            t0 = chrono::steady_clock::now();
+            vector<string> named = ph.detect_maha_group_conflict(oe, "");
+            double sec = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
+            int nflag = 0, nwood = 0;
+            for (auto& r : ph.get_maha_results())
+            {
+                if (r.flagged) nflag++;
+                if (r.nobs > r.nreals) nwood++;
+            }
+            printf("  %6d %7d %7d %9.3f %9.3f %6d %6d %8d\n", cs.N, cs.nobs, nnz, pdc_sec, sec, nflag, (int)named.size(), nwood);
+            fflush(stdout);
+            pcsv << cs.N << "," << cs.nobs << "," << nnz << "," << ngroups << "," << pdc_sec << "," << sec
+                 << "," << nflag << "," << named.size() << "," << nwood << endl;
+            f_rec.close();
+        }
+    }
+    pcsv.close();
+    remove("selftest_maha_profile.rec");
+    cout << "  wrote selftest_maha_profile.csv" << endl;
+}
+
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -6461,6 +7038,12 @@ int main()
     run_test(test_ies_prior_scaling_is_neutral, "test_ies_prior_scaling_is_neutral");
     run_test(test_prior_anomaly_scaling, "test_prior_anomaly_scaling");
     run_test(test_prior_inv_sqrt_diag, "test_prior_inv_sqrt_diag");
+    run_test(test_maha_pdc_dense, "test_maha_pdc_dense");
+    run_test(test_maha_pdc_false_flag_rate, "test_maha_pdc_false_flag_rate");
+    run_test(test_maha_pdc_attribution, "test_maha_pdc_attribution");
+    run_test(test_maha_pdc_no_noise_roundoff, "test_maha_pdc_no_noise_roundoff");
+    run_test(test_maha_pdc_ies, "test_maha_pdc_ies");
+    run_test(test_maha_pdc_profile_temp, "test_maha_pdc_profile_temp");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;

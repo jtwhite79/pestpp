@@ -3737,6 +3737,7 @@ void MOEA::initialize_finish()
         frec << sum << endl;
         cout << sum << endl;
 	    string opt_member;
+		op_unshifted = op;
 		ObservationEnsemble shifted_op = get_chance_shifted_op(dp, op, opt_member);
 		ss.str("");
 		ss << file_manager.get_base_filename() << ".0.chance." << obs_pop_file_tag;
@@ -3905,6 +3906,7 @@ void MOEA::initialize_finish()
 
     par_sim_map.clear();
     obs_sim_map.clear();
+    fixed_sim_map.clear();
     update_sim_maps(dp,op);
     ss.str("");
     ss << "number of initial feasible solutions: " << objectives.get_num_feasible();
@@ -3963,6 +3965,12 @@ void MOEA::update_sim_maps(ParameterEnsemble& _dp, ObservationEnsemble& _op)
     {
         obs_sim_map[ridx.first] = _op.get_eigen_ptr()->row(ridx.second);
     }
+    //and the fixed par values, so members from earlier generations still have them when
+    //fill_populations_from_maps() rebuilds the population
+    map<string, map<string, double>> fi = _dp.get_fixed_info().get_fixed_info_map();
+    for (auto& pf : fi)
+        for (auto& rv : pf.second)
+            fixed_sim_map[pf.first][rv.first] = rv.second;
 
 }
 
@@ -4440,6 +4448,22 @@ void MOEA::fill_populations_from_maps(ParameterEnsemble& new_dp, ObservationEnse
     {
         new_op.get_eigen_ptr_4_mod()->row(ridx.second) = obs_sim_map.at(ridx.first);
     }
+    //reserve() leaves the fixed par record holding only the current generation's members,
+    //so hand back the fixed values for everyone in the rebuilt population
+    if (fixed_sim_map.size() > 0)
+    {
+        map<string, map<string, double>> fi;
+        for (auto& pf : fixed_sim_map)
+            for (auto& rname : rnames)
+            {
+                auto it = pf.second.find(rname);
+                if (it == pf.second.end())
+                    throw_moea_error("fill_populations_from_maps(): no fixed value for par '" +
+                        pf.first + "' for member '" + rname + "'");
+                fi[pf.first][rname] = it->second;
+            }
+        new_dp.get_fixed_info().add_realizations(fi);
+    }
 
 }
 
@@ -4511,8 +4535,32 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
             fill_populations_from_maps(ctx.new_dp,ctx.new_op);
         }
 
+        //the population before risk shifting, kept so the survivors' unshifted values can go
+        //into op_unshifted after sorting
+        ObservationEnsemble raw_op;
 		if (constraints.get_use_chance())
 		{
+            //without the multi-gen population, the parents have to compete with the children,
+            //the same as in the non-chance branch below.  op holds the parents' shifted values,
+            //so add their unshifted values and shift parents and children together against the
+            //current stacks
+            if (!should_use_multigen())
+            {
+                vector<string> pnames = dp.get_real_names();
+                vector<string> onames = ctx.new_op.get_var_names();
+                ObservationEnsemble parent_raw(&pest_scenario, &rand_gen,
+                    op_unshifted.get_eigen(pnames, onames), pnames, onames);
+                ctx.new_dp.append_other_rows(dp);
+                if (dp.get_fixed_info().get_map_size() > 0)
+                {
+                    map<string,map<string,double>> fi = dp.get_fixed_info().get_fixed_info_map();
+                    ctx.new_dp.get_fixed_info().add_realizations(fi);
+                }
+                //true: the parents' names go into the original-name list too, which is what
+                //decides the rows a saved population file gets
+                ctx.new_op.append_other_rows(parent_raw, true);
+            }
+            raw_op = ctx.new_op;
 
             if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 2) {
                 ss.str("");
@@ -4590,6 +4638,11 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
 			ctx.new_op.keep_rows(keep);
 			dp = ctx.new_dp;
 			op = ctx.new_op;
+			if (constraints.get_use_chance())
+			{
+				raw_op.keep_rows(keep);
+				op_unshifted = raw_op;
+			}
 
 
 
@@ -4635,6 +4688,11 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
 			ctx.new_op.keep_rows(keep);
 			dp = ctx.new_dp;
 			op = ctx.new_op;
+			if (constraints.get_use_chance())
+			{
+				raw_op.keep_rows(keep);
+				op_unshifted = raw_op;
+			}
 			update_archive_spea(op, dp);
 		}
 
@@ -5161,6 +5219,16 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 
 	Parameters lb = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ub = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	// the bounds are compared with the population's values, so they have to be in the same space.
+	// the population is held in numeric (transformed) space; comparing log10 values against
+	// control file bounds called nearly every move of a log-transformed dec var out of bounds and
+	// pushed the whole population onto its upper bound within a few generations. the initial
+	// velocities and the other generators already transform their bounds the same way
+	if (_dp.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+	{
+		_dp.get_par_transform().ctl2numeric_ip(lb);
+		_dp.get_par_transform().ctl2numeric_ip(ub);
+	}
 
 	// the population can hold more than the dec vars (e.g. a supplied dv population file that
 	// carries every par) and in any order, so find each dec var's column by name. dv_idx[j] is

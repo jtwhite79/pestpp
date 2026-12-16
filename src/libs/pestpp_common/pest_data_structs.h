@@ -668,6 +668,8 @@ public:
 	void set_ies_save_rescov(bool _flag) { ies_save_rescov = _flag; }
 	double get_ies_pdc_sigma_distance() const { return ies_pdc_sigma_distance; }
 	void set_ies_pdc_sigma_distance(double distance) { ies_pdc_sigma_distance = distance; }
+	bool get_ies_pdc_maha() const { return ies_pdc_maha; }
+	void set_ies_pdc_maha(bool _flag) { ies_pdc_maha = _flag; }
 	bool get_ies_use_mda() const { return ies_use_mda; }
 	void set_ies_use_mda(bool _flag) { ies_use_mda = _flag; }
 	double get_ies_mda_init_fac() const { return ies_mda_init_fac; }
@@ -1093,6 +1095,7 @@ private:
 	bool ies_drop_conflicts;
 	bool ies_save_rescov;
 	double ies_pdc_sigma_distance;
+	bool ies_pdc_maha;
 	bool ies_use_mda;
 	double ies_mda_init_fac;
 	double ies_mda_dec_fac;

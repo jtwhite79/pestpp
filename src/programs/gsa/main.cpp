@@ -66,6 +66,8 @@ using Eigen::VectorXd;
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
@@ -254,6 +256,7 @@ int main(int argc, char* argv[])
 	//OutputFileWriter(FileManager &_file_manager, Pest &_pest_scenario, bool restart_flag = false, bool _save_rei = true, int _eigenwrite = 0);
 	OutputFileWriter output_writer(file_manager, pest_scenario, false, false);
 	ofstream &frec = file_manager.rec_ofstream();
+	fatal_rec_file = file_manager.build_filename("rec", true);
 	output_writer.scenario_report(frec);
 	//output_writer.scenario_io_report(frec);
 	//output_writer.scenario_par_report(frec);
@@ -473,7 +476,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -481,7 +484,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 

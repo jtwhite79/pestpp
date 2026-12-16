@@ -340,8 +340,15 @@ private:
 	map<string, int> init_real_run_ids;
 	ParameterEnsemble dp, dp_archive;
 	ObservationEnsemble op, op_archive;
+	//with chance constraints, op holds the current population's risk-shifted values; this is
+	//the same population before shifting, so parents can be shifted again together with the
+	//children against the current stacks
+	ObservationEnsemble op_unshifted;
 
 	map<string,Eigen::VectorXd> par_sim_map, obs_sim_map, pso_velocity_map;
+	//fixed par values for every member in the multi-gen maps, laid out like FixedParInfo
+	//(par name -> member name -> value) so they go straight back into a rebuilt population
+	map<string, map<string, double>> fixed_sim_map;
 
 	ParameterEnsemble pso_velocity, pso_pbest_dp;
 	ObservationEnsemble pso_pbest_op;

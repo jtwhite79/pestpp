@@ -47,6 +47,8 @@ using namespace pest_utils;
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
@@ -156,6 +158,7 @@ int main(int argc, char* argv[])
 		}
 
 		ofstream &fout_rec = file_manager.rec_ofstream();
+		fatal_rec_file = file_manager.build_filename("rec", true);
 		PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 
@@ -320,7 +323,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -328,7 +331,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif

@@ -292,6 +292,8 @@ private:
 
 	//error handlers
 	void throw_constraints_error(string message, bool should_throw = true);
+	//split a nested stack row name "<stack real>||<member>"; throws on a malformed name
+	pair<string, string> split_nested_stack_name(const string& n, const string& which);
 	void throw_constraints_error(string message, const vector<string>& messages, bool should_throw = true);
 	void throw_constraints_error(string message, const set<string>& messages, bool should_throw = true);
 
