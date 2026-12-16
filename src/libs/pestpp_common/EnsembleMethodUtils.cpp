@@ -4003,6 +4003,11 @@ vector<string> L2PhiHandler::detect_maha_group_conflict(ObservationEnsemble& _oe
     stringstream ss;
     maha_conflict.clear();
     maha_results.clear();
+    //the check needs a real measurement noise level.  with ies_no_noise (set by the user,
+    //or by v6 when no noise options are given) the only one is 1/w, and weights are rarely
+    //that, so the check is not done
+    if (pest_scenario->get_pestpp_options().get_ies_no_noise())
+        return maha_conflict;
 
     set<string> ineq;
     for (auto& oname : get_lt_obs_names())
@@ -4049,64 +4054,78 @@ vector<string> L2PhiHandler::detect_maha_group_conflict(ObservationEnsemble& _oe
     if (obs_names.size() == 0)
         return maha_conflict;
 
+    //the noise variance of each obs from the obs+noise ensemble.  an obs with no spread
+    //there (a user-supplied obs ensemble with a constant column, or a spread that is just
+    //round off) has no noise level to measure against, so it is left out of the check
+    int oe_base_nr = oe_base->shape().first;
+    if (oe_base_nr < 2)
+        return maha_conflict;
+    Eigen::VectorXd t;
+    double mn, w, nv;
+    map<string, double> obs_nv;
+    map<string, int> group_no_spread;
+    for (int ig = 0; ig < group_names.size(); ig++)
+    {
+        for (auto i : group_idxs[ig])
+        {
+            const string& oname = obs_names[i];
+            w = oi->get_weight(oname);
+            t = oe_base->get_eigen_ptr()->col(omap.at(oname));
+            mn = t.mean();
+            nv = (t.array() - mn).square().sum() / (oe_base_nr - 1);
+            if (!(nv > 1.0e-16 / (w * w)))
+            {
+                group_no_spread[group_names[ig]]++;
+                continue;
+            }
+            obs_nv[oname] = nv;
+        }
+    }
+    {
+        vector<string> keep_names;
+        vector<string> keep_groups;
+        vector<vector<int>> keep_idxs;
+        for (int ig = 0; ig < group_names.size(); ig++)
+        {
+            vector<int> idx;
+            for (auto i : group_idxs[ig])
+            {
+                if (obs_nv.find(obs_names[i]) == obs_nv.end())
+                    continue;
+                idx.push_back(keep_names.size());
+                keep_names.push_back(obs_names[i]);
+            }
+            keep_groups.push_back(group_names[ig]);
+            keep_idxs.push_back(idx);
+        }
+        obs_names = keep_names;
+        group_names = keep_groups;
+        group_idxs = keep_idxs;
+    }
+
     vector<string> real_names = _oe.get_real_names();
     Eigen::MatrixXd sim = _oe.get_eigen(vector<string>(), obs_names);
     Eigen::MatrixXd noisy = oe_base->get_eigen(real_names, obs_names);
     Eigen::VectorXd obsval(obs_names.size()), noise_var(obs_names.size());
     const Observations& ctl_obs = pest_scenario->get_ctl_observations();
-    int oe_base_nr = oe_base->shape().first;
-    Eigen::VectorXd t;
-    double mn, w, wvar;
-    vector<int> no_noise_idx;
-    //with ies_no_noise (set by the user, or by v6 when no noise options are given) the
-    //obs+noise ensemble is just copies of obsval - possibly with round off in it, which
-    //must not be taken for a noise variance.  so decide from the option, not the values
-    bool no_noise = pest_scenario->get_pestpp_options().get_ies_no_noise();
     for (int i = 0; i < obs_names.size(); i++)
     {
         obsval[i] = ctl_obs.get_rec(obs_names[i]);
-        w = oi->get_weight(obs_names[i]);
-        wvar = 1.0 / (w * w);
-        noise_var[i] = 0.0;
-        if ((!no_noise) && (oe_base_nr > 1))
-        {
-            t = oe_base->get_eigen_ptr()->col(omap.at(obs_names[i]));
-            mn = t.mean();
-            noise_var[i] = (t.array() - mn).square().sum() / (oe_base_nr - 1);
-        }
-        //no noise, or a spread too small to be anything but round off (below 1e-8 of the
-        //noise std the weight implies)
-        if (!(noise_var[i] > 1.0e-16 * wvar))
-        {
-            noise_var[i] = wvar;
-            no_noise_idx.push_back(i);
-            noisy.col(i).setConstant(obsval[i]);
-        }
-    }
-
-    //obs that carry no noise in oe_base (ies_no_noise, the v6 default without noise
-    //options): the data residual is just obsval - s_j, but the pseudo-data still need the
-    //measurement error the observed values carry.  draw it here from 1/w^2 off a local,
-    //fixed-seed generator so the ies random stream is untouched and every call gets the
-    //same draws.  obs that do carry noise use their own e_k
-    Eigen::MatrixXd pseudo_noise;
-    if (no_noise_idx.size() > 0)
-    {
-        pseudo_noise = noisy;
-        pseudo_noise.rowwise() -= obsval.transpose();
-        std::mt19937 pgen(pest_scenario->get_pestpp_options().get_random_seed());
-        double nsd;
-        for (auto i : no_noise_idx)
-        {
-            nsd = sqrt(noise_var[i]);
-            for (int j = 0; j < pseudo_noise.rows(); j++)
-                pseudo_noise(j, i) = nsd * draw_standard_normal(pgen);
-        }
+        noise_var[i] = obs_nv.at(obs_names[i]);
     }
 
     double sd = pest_scenario->get_pestpp_options().get_ies_pdc_sigma_distance();
-    maha_results = maha_pdc_by_group(sim, noisy, obsval, noise_var, group_names, group_idxs, sd,
-        4, (no_noise_idx.size() > 0) ? &pseudo_noise : nullptr);
+    maha_results = maha_pdc_by_group(sim, noisy, obsval, noise_var, group_names, group_idxs, sd, 4);
+    for (auto& r : maha_results)
+    {
+        if (group_no_spread.find(r.group) == group_no_spread.end())
+            continue;
+        ss.str("");
+        ss << group_no_spread.at(r.group) << " obs with no noise spread left out";
+        if (r.note.size() > 0)
+            ss << "; " << r.note;
+        r.note = ss.str();
+    }
 
     for (int ig = 0; ig < maha_results.size(); ig++)
         for (auto i : maha_results[ig].conflict_idx)
@@ -4119,20 +4138,34 @@ vector<string> L2PhiHandler::detect_maha_group_conflict(ObservationEnsemble& _oe
     ofstream gcsv(file_manager->get_base_filename() + file_tag + ".pdc_maha.csv");
     if (gcsv.bad())
         throw runtime_error("L2PhiHandler::detect_maha_group_conflict() error opening group csv");
-    gcsv << "group,nobs,nreals,skipped,data_min_d2,data_mean_d2,nearest_real,ref_min_d2_mean,ref_min_d2_std,ref_min_d2_max,cutoff,flagged,num_obs_in_conflict,resolved" << endl;
+    gcsv << "group,nobs,nreals,skipped,data_min_d2,data_mean_d2,nearest_real,ref_min_d2_mean,ref_min_d2_std,ref_min_d2_max,cutoff,flagged,num_obs_in_conflict,resolved,note" << endl;
+    string note;
     for (auto& r : maha_results)
     {
+        note = r.note;
+        replace(note.begin(), note.end(), ',', ';');
         gcsv << pest_utils::lower_cp(r.group) << "," << r.nobs << "," << r.nreals << "," << r.skipped;
         if (r.skipped)
         {
-            gcsv << ",,,,,,,,0,0,1" << endl;
+            gcsv << ",,,,,,,,0,0,1," << note << endl;
             continue;
         }
         gcsv << "," << r.data_min_d2 << "," << r.data_mean_d2 << "," << pest_utils::lower_cp(real_names[r.nearest_real]);
         gcsv << "," << r.ref_mean << "," << r.ref_std << "," << r.ref_max << "," << r.cutoff;
-        gcsv << "," << r.flagged << "," << r.conflict_idx.size() << "," << r.resolved << endl;
+        gcsv << "," << r.flagged << "," << r.conflict_idx.size() << "," << r.resolved << "," << note << endl;
     }
     gcsv.close();
+
+    //a group the check couldn't do is a warning, not a stop
+    for (auto& r : maha_results)
+    {
+        if (!r.failed)
+            continue;
+        ss.str("");
+        ss << "WARNING: mahalanobis pdc check skipped obs group '" << pest_utils::lower_cp(r.group) << "': " << r.note << endl;
+        cout << ss.str();
+        file_manager->rec_ofstream() << ss.str();
+    }
 
     //conflicted obs, with the same stats columns as the per-obs pdc csv
     set<string> per_obs_conflict;
@@ -7552,7 +7585,11 @@ void EnsembleMethod::initialize_finish(int cycle)
 	message(1,"checking for prior-data conflict");
     vector<string> in_conflict = ph.detect_simulation_data_conflict(oe,".0.pdc.csv");
     int num_pdc_conflict = in_conflict.size();
-    if (ppo->get_ies_pdc_maha())
+    if ((ppo->get_ies_pdc_maha()) && (ppo->get_ies_no_noise()))
+    {
+        message(0, "NOTE: mahalanobis pdc check (ies_pdc_maha) not done: no obs noise is being used (ies_no_noise), so there is no measurement noise level to check against.  give obs noise (e.g. a 'standard_deviation' column in the external obs data) to use it");
+    }
+    else if (ppo->get_ies_pdc_maha())
     {
         message(1, "checking for prior-data conflict by obs group (mahalanobis)");
         performance_log->log_event("mahalanobis pdc check");

@@ -23,13 +23,12 @@ The reference for "how small should the smallest distance be" comes from the
 ensemble itself: each realization k is treated as pseudo-data (s_k + e_k, its
 simulated outputs plus its own noise, standing in for the measurement error the
 observed values carry) and its smallest distance to the other realizations
-(s_j - e_j, the same pairing as the data) is found.  When the noisy obs carry no
-noise (ies_no_noise, the v6 default without noise options) e_j is zero on both
-sides and the pseudo-data measurement error comes from pseudo_noise instead,
-drawn by the caller from 1/w^2.  k is left out of the covariance when doing
+(s_j - e_j, the same pairing as the data) is found.  So the noisy obs have to
+carry real noise - the caller does not do the check with ies_no_noise.  k is left
+out of the covariance when doing
 this - otherwise s_k sits inside the ensemble span and always looks closer than
 real data can.  Leaving k out is a rank-one change, so it is done exactly with
-sherman-morrison off one extra factor rather than N refactors.
+sherman-morrison off one extra svd rather than N refactors.
 
 The group is in conflict when the data's smallest distance is larger than every
 reference value (sigma_dist <= 0, the same "outside the whole range" meaning as the
@@ -42,23 +41,23 @@ other obs in the group), move the largest |z| obs to the conflict list, and chec
 the group again.  The number removed per step doubles (1,2,4,...) so a group where
 everything is in conflict takes log2(nobs) steps, not nobs steps.
 
-C is factored the cheaper way for each group: when the group has more obs than
-realizations, through woodbury with Delta the n x N scaled deviations,
-C^-1 = R^-1 - R^-1 Delta (I + Delta^T R^-1 Delta)^-1 Delta^T R^-1, an N x N solve;
-otherwise C itself, an n x n solve.  The two agree up to round off.
+Everything is first divided by the noise std, so C becomes (scaled spread) + I and
+every group is in noise units.  C is then held as a thin svd of the scaled
+deviations (U, sv, V), so C^-1 = (I - U U^T) + U diag(1/(1+sv^2)) U^T and every
+distance, and the leave-one-out downdate, is a sum of non-negative pieces.  That
+keeps the digits when the noise std is tiny next to the prior spread, where
+factoring C (or the woodbury N x N system) lost them.  The cost is one thin svd of
+the n x N deviations per group, about the same as either factor.
 */
 
 //the distances for one set of obs.  sim and noisy are nreals x nobs with rows paired
 //by realization, obsval and noise_var are nobs long.  ref_min_d2 is left empty when
 //do_ref is false; z is only filled when do_z is true and is evaluated at the
-//realization nearest the data.  pseudo_noise (nreals x nobs), when given, is the
-//measurement error added to pseudo-data k instead of e_k = noisy_k - obsval - used
-//when the noisy obs carry no noise (ies_no_noise), so the pseudo-data still carry the
-//measurement error the observed values do
+//realization nearest the data
 void maha_group_distances(const Eigen::MatrixXd& sim, const Eigen::MatrixXd& noisy,
 	const Eigen::VectorXd& obsval, const Eigen::VectorXd& noise_var,
 	Eigen::VectorXd& data_d2, Eigen::VectorXd& ref_min_d2, Eigen::VectorXd& z,
-	bool do_ref = true, bool do_z = false, const Eigen::MatrixXd* pseudo_noise = nullptr);
+	bool do_ref = true, bool do_z = false);
 
 class MahaGroupResult
 {
@@ -67,7 +66,10 @@ public:
 	int nobs = 0;
 	int nreals = 0;
 	bool skipped = false;
-	string skip_reason;
+	//true when the group was skipped because the check itself threw
+	bool failed = false;
+	//why the group was skipped, or why naming stopped early
+	string note;
 	//per realization distances of the data, whole group
 	Eigen::VectorXd data_d2;
 	double data_min_d2 = 0.0;
@@ -92,13 +94,13 @@ public:
 //the whole check for one group: distances, flag, and greedy removal when flagged
 MahaGroupResult maha_group_pdc(const Eigen::MatrixXd& sim, const Eigen::MatrixXd& noisy,
 	const Eigen::VectorXd& obsval, const Eigen::VectorXd& noise_var, double sigma_dist,
-	int min_reals = 4, const Eigen::MatrixXd* pseudo_noise = nullptr);
+	int min_reals = 4);
 
 //every group, in the order of group_names.  sim and noisy are nreals x (all obs),
 //group_idxs are column indices into them
 vector<MahaGroupResult> maha_pdc_by_group(const Eigen::MatrixXd& sim, const Eigen::MatrixXd& noisy,
 	const Eigen::VectorXd& obsval, const Eigen::VectorXd& noise_var,
 	const vector<string>& group_names, const vector<vector<int>>& group_idxs,
-	double sigma_dist, int min_reals = 4, const Eigen::MatrixXd* pseudo_noise = nullptr);
+	double sigma_dist, int min_reals = 4);
 
 #endif /* MAHAPDC_H_ */
