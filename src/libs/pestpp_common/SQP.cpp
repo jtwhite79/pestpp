@@ -1345,7 +1345,7 @@ int SeqQuadProgram::initialize_prepare()
 		message(0, "'noptmax'=0, running control file parameter values and quitting");
 		
 		current_ctl_dv_values = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = dv.get_par_transform();
+		const ParamTransformSeq& pts = dv.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), pest_scenario.get_ctl_ordered_par_names());
@@ -1623,7 +1623,7 @@ void SeqQuadProgram::prep_4_fd_grad()
 		{
 			//make the initial base run
 			cout << "  ---  running the model once with initial decision variables  ---  " << endl;
-			ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+			const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 			int run_id = run_mgr_ptr->add_run(pts.ctl2model_cp(current_ctl_dv_values));
 			queue_chance_runs();
 
@@ -1982,7 +1982,7 @@ int SeqQuadProgram::prep_4_ensemble_grad_prepare()
 		Parameters pars;
 		vector<double> mv = dv.get_mean_stl_var_vector();
 		pars.update(dv.get_var_names(), dv.get_mean_stl_var_vector());
-		ParamTransformSeq pts = dv.get_par_transform();
+		const ParamTransformSeq& pts = dv.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), dv.get_var_names());
@@ -2119,7 +2119,7 @@ void SeqQuadProgram::prep_4_ensemble_grad_finish()
 	/*vector<double> vals = dv.get_mean_stl_var_vector();
 	vector<string> names = dv.get_var_names();
 	current_ctl_dv_values.update(names, vals);
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 	pts.numeric2ctl_ip(current_ctl_dv_values);
 	vals = oe.get_mean_stl_var_vector();
 	names = oe.get_var_names();
@@ -4001,7 +4001,7 @@ FilterRec SeqQuadProgram::trust_region_step(Eigen::VectorXd& grad, map<string, d
 				const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 				Parameters lbnd = par_info.get_low_bnd(dv_names);
 				Parameters ubnd = par_info.get_up_bnd(dv_names);
-				ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+				const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 				par_transform.ctl2numeric_ip(lbnd);
 				par_transform.ctl2numeric_ip(ubnd);
 
@@ -4737,16 +4737,21 @@ Ensemble SeqQuadProgram::get_pi_ensemble(ParameterEnsemble& _dv, vector<string>&
 	pioe.reserve(realnames, pinames);
 	Eigen::MatrixXd piX(realnames.size(), pinames.size());
 
-	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+	// the realization goes on top of the matching base values (numeric or ctl), and numeric
+	// values come back to ctl values with fixed and tied pars put back in.  going back on
+	// the ctl pars themselves would take 10^ of every log par again each realization
+	bool is_num = _dv.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+	Parameters base_pars = pest_scenario.get_ctl_parameters();
+	if (is_num)
+		pts.ctl2numeric_ip(base_pars);
 
 	int i = 0;
 	for (auto& real : realnames)
 	{
-		Eigen::VectorXd parvals = _dv.get_real_vector(real);
-		pars.update_without_clear(parnames, parvals);
-
-		if (_dv.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+		Parameters pars = base_pars;
+		pars.update_without_clear(parnames, _dv.get_real_vector(real));
+		if (is_num)
 			pts.numeric2ctl_ip(pars);
 
 		int j = 0;
@@ -4983,7 +4988,7 @@ bool SeqQuadProgram::recalc_search_direction_vector(const string& rname, Paramet
 				const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 				Parameters lbnd = par_info.get_low_bnd(dv_names);
 				Parameters ubnd = par_info.get_up_bnd(dv_names);
-				ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+				const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 				par_transform.ctl2numeric_ip(lbnd);
 				par_transform.ctl2numeric_ip(ubnd);
 
@@ -5165,7 +5170,7 @@ bool SeqQuadProgram::solve_new_ensemble()
 		const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 		Parameters lbnd = par_info.get_low_bnd(dv_names);
 		Parameters ubnd = par_info.get_up_bnd(dv_names);
-		ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 		par_transform.ctl2numeric_ip(lbnd);
 		par_transform.ctl2numeric_ip(ubnd);
 
@@ -5350,7 +5355,9 @@ bool SeqQuadProgram::seek_feasible()
 	set<string>snames(dv_names.begin(), dv_names.end());
 	set<string>::iterator send = snames.end();
 	ParameterInfo* pi = ies_pest_scenario.get_ctl_parameter_info_ptr_4_mod();
-	ParamTransformSeq pts = ies_pest_scenario.get_base_par_tran_seq_4_mod();
+	// a reference: the pars must be fixed in this throwaway scenario's own transforms (a
+	// Pest copy now owns its transforms, so this no longer reaches pest_scenario)
+	ParamTransformSeq& pts = ies_pest_scenario.get_base_par_tran_seq_4_mod();
 	TranFixed* tf_ptr = pts.get_fixed_ptr_4_mod();
 
 	Parameters& ctl_pars = ies_pest_scenario.get_ctl_parameters_4_mod();
@@ -5581,7 +5588,7 @@ double SeqQuadProgram::get_obj_value(Parameters& _current_ctl_dv_vals, Observati
 		else
 		{
 			Parameters pars = _current_ctl_dv_vals;
-			ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+			const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 			pts.ctl2numeric_ip(pars);
 			for (auto& dv_name : dv_names)
 				v += obj_func_coef_map[dv_name] * pars.get_rec(dv_name);
@@ -5630,7 +5637,7 @@ Eigen::VectorXd SeqQuadProgram::get_obj_vector(ParameterEnsemble& _dv, Observati
 	{
 		_dv.transform_ip(ParameterEnsemble::transStatus::NUM);
 		Parameters pars = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		pts.ctl2numeric_ip(pars);
 		Eigen::VectorXd real;
 		vector<string> vnames = _dv.get_var_names();
@@ -7321,7 +7328,7 @@ ParameterEnsemble CovMatAdap::generate_population(Parameters& _curr_m, Parameter
 	if (all_adj_par_names.size() > parnames.size())
 	{
 		Parameters all_pars = pest_scenario_ptr->get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario_ptr->get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario_ptr->get_base_par_tran_seq();
 
 		if (new_reals.get_trans_status() == ParameterEnsemble::transStatus::NUM)
 			pts.ctl2numeric_ip(all_pars);

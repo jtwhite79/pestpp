@@ -3999,15 +3999,18 @@ map<string, map<string, double>> Constraints::get_ensemble_violations_map(Parame
 		violations[name] = vmap;
 	}
 
-	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
-	pts.ctl2numeric_ip(pars);
+	// prior info equations are written in control file values (log(x) in the equation takes
+	// the log itself), so each realization goes back to ctl values before the check
+	Parameters base_pars = pest_scenario.get_ctl_parameters();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+	pts.ctl2numeric_ip(base_pars);
 	pe.transform_ip(ParameterEnsemble::transStatus::NUM);
 	vnames = pe.get_var_names();
 	for (auto& name : pe_names)
 	{
-		v = pe.get_real_vector(name);
-		pars.update_without_clear(vnames, v);
+		Parameters pars = base_pars;
+		pars.update_without_clear(vnames, pe.get_real_vector(name));
+		pts.numeric2ctl_ip(pars);
 		vmap = get_unsatified_pi_constraints(pars);
 		violations[name].insert(vmap.begin(), vmap.end());
 	}

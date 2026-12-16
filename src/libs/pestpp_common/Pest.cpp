@@ -1638,6 +1638,13 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 	const ParameterRec *p_rec;
 	Parameters upgrade_ctl_pars;
 	Parameters last_ctl_pars;
+	// is val within bnd_tol of the par's range from bnd
+	auto near_bnd = [bnd_tol](const ParameterRec* rec, double val, double bnd)
+	{
+		if ((rec->tranform_type == ParameterRec::TRAN_TYPE::LOG) && (val > 0.0) && (rec->lbnd > 0.0))
+			return abs(log10(val) - log10(bnd)) <= bnd_tol * (log10(rec->ubnd) - log10(rec->lbnd));
+		return abs(val - bnd) <= bnd_tol * (rec->ubnd - rec->lbnd);
+	};
 
 	if (pestpp_options->get_enforce_tied_bounds())
 	{
@@ -1660,6 +1667,11 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		
 		p_rec = p_info.get_parameter_rec_ptr(p.first);
 		parchglim = p_rec->chglim;
+		// fixed pars never move, and a par that has not moved cannot break a change limit
+		// or a bound in this upgrade.  (a fixed par at 0 used to give a zero scaling factor
+		// here, since its 0 upgrade value is swapped for ubnd/4 below but last_val is not)
+		if ((p_rec->tranform_type == ParameterRec::TRAN_TYPE::FIXED) || (p.second == last_val))
+			continue;
 
 		if (p.second == 0.0)
 			p.second = p_rec->ubnd / 4.0;
@@ -1765,12 +1777,12 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 			// This parameter should have been frozen probably but somehow slipped through the cracks
 			// Perhaps due to tolerances or just barely being under/over
             // Check if both p.second and last_val are within bnd_tol of the upper bound
-            bool skip_ub = (abs(p_rec->ubnd - p.second) <= bnd_tol) && 
-                           (abs(p_rec->ubnd - last_val) <= bnd_tol);
+            // "within" is a fraction (bnd_tol) of the par's range, in log10 values for log pars,
+            // so it works the same whatever the par's units
+            bool skip_ub = near_bnd(p_rec, p.second, p_rec->ubnd) && near_bnd(p_rec, last_val, p_rec->ubnd);
 
             // Check if both p.second and last_val are within bnd_tol of the lower bound
-            bool skip_lb = (abs(p.second - p_rec->lbnd) <= bnd_tol) && 
-                           (abs(last_val - p_rec->lbnd) <= bnd_tol);
+            bool skip_lb = near_bnd(p_rec, p.second, p_rec->lbnd) && near_bnd(p_rec, last_val, p_rec->lbnd);
 
             // If close to either bound, skip the rest of the bound checking for this parameter
             if (skip_ub || skip_lb)
@@ -1881,44 +1893,39 @@ pair<Parameters,Parameters> Pest::get_effective_ctl_lower_upper_bnd(Parameters &
 	if (base_par_transform.get_tied_ptr()->get_items().size() == 0)
 		return pair<Parameters,Parameters>(lbnd,ubnd);
 	auto tt_items = base_par_transform.get_tied_ptr()->get_items();
-	double ref_bnd, tie_bnd, tie_ratio,dist_ratio,new_bnd;
-	double tie_val, ref_val;
+	// a tied par is ratio * its parent, so a parent move of dp moves the tied par by
+	// ratio * dp.  the room the tied par has to its own bounds, divided by the ratio, is the
+	// room the parent has.  a negative ratio swaps which tied bound limits which way.  a tied
+	// par at or past a bound gives no room that way, so the parent is held there
+	double ratio, ref_val, tie_val, room_down, room_up, p_down, p_up, new_bnd;
 	for (auto &tt_item : tt_items)
 	{
-		ref_val = pars.get_rec(tt_item.second.first);
+		const string& ref_name = tt_item.second.first;
+		ratio = tt_item.second.second;
+		if ((ratio == 0.0) || (!isfinite(ratio)))
+			continue;
+		ref_val = pars.get_rec(ref_name);
 		tie_val = pars.get_rec(tt_item.first);
-		
-		//lower bound
-		ref_bnd = ref_val - ctl_parameter_info.get_parameter_rec_ptr(tt_item.second.first)->lbnd;
-		tie_bnd = tie_val - ctl_parameter_info.get_parameter_rec_ptr(tt_item.first)->lbnd;
-		tie_ratio = tt_item.second.second;
-		if ((ref_bnd <= 0) || (tie_bnd <= 0))
-			new_bnd = ref_val;
+		const ParameterRec* tie_rec = ctl_parameter_info.get_parameter_rec_ptr(tt_item.first);
+		room_down = max(0.0, tie_val - tie_rec->lbnd);
+		room_up = max(0.0, tie_rec->ubnd - tie_val);
+		if (ratio > 0.0)
+		{
+			p_down = room_down / ratio;
+			p_up = room_up / ratio;
+		}
 		else
 		{
-			dist_ratio = tie_bnd / ref_bnd;
-			new_bnd = ref_val - (dist_ratio * ref_bnd);
+			p_down = room_up / -ratio;
+			p_up = room_down / -ratio;
 		}
-		if (new_bnd > lbnd.get_rec(tt_item.second.first))
-		{
-			lbnd.update_rec(tt_item.second.first, new_bnd);
-		}
-		
-		//upper bound
-		ref_bnd = ctl_parameter_info.get_parameter_rec_ptr(tt_item.second.first)->ubnd - ref_val;
-		tie_bnd = ctl_parameter_info.get_parameter_rec_ptr(tt_item.first)->ubnd - tie_val;
-		tie_ratio = tt_item.second.second;
-		if ((ref_bnd <= 0) || (tie_bnd <= 0))
-			new_bnd = ref_val;
-		else
-		{
-			dist_ratio = tie_bnd / ref_bnd;
-			new_bnd = ref_val + (dist_ratio * ref_bnd);
-		}
-		if (new_bnd < ubnd.get_rec(tt_item.second.first))
-		{
-			ubnd.update_rec(tt_item.second.first, new_bnd);
-		}
+
+		new_bnd = ref_val - p_down;
+		if (new_bnd > lbnd.get_rec(ref_name))
+			lbnd.update_rec(ref_name, new_bnd);
+		new_bnd = ref_val + p_up;
+		if (new_bnd < ubnd.get_rec(ref_name))
+			ubnd.update_rec(ref_name, new_bnd);
 	}
 	return pair<Parameters,Parameters>(lbnd,ubnd);
 }
@@ -2981,9 +2988,12 @@ void Pest::tokens_to_par_rec(ofstream &f_rec, const vector<string>& tokens, Tran
         throw_control_file_error(f_rec,"denormal parlbnd '"+tokens[4]+"' for parameter "+tokens[0]);
     if ((pi.ubnd != 0) && (!isnormal(pi.ubnd)))
         throw_control_file_error(f_rec,"denormal parubnd '"+tokens[5]+"' for parameter "+tokens[0]);
-    if ((pi.scale != 0) && (!isnormal(pi.scale)))
+    // check the values just read (pi.scale and pi.offset are not set until further down)
+    if (scale == 0.0)
+        throw_control_file_error(f_rec,"scale '"+tokens[7]+"' for parameter "+tokens[0]+" is zero, the model would only ever get the offset");
+    if (!isnormal(scale))
         throw_control_file_error(f_rec,"denormal scale '"+tokens[7]+"' for parameter "+tokens[0]);
-    if ((pi.offset != 0) && (!isnormal(pi.offset)))
+    if ((offset != 0) && (!isnormal(offset)))
         throw_control_file_error(f_rec,"denormal offset '"+tokens[8]+"' for parameter "+tokens[0]);
 
     if (control_info.numcom > 1)

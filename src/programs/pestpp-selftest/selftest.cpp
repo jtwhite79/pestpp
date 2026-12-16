@@ -165,6 +165,16 @@ static void CHK(bool cond, const string& msg)
     ++g_total;
     if (!cond) { ++g_fail; cout << "  [FAIL] " << msg << endl; }
 }
+// a check for a known problem that is not fixed yet.  cond is the right behavior.  while
+// the problem is still there it is listed as KNOWN and does not fail the selftest.  once it
+// is fixed the check fails, so it gets turned into a plain CHK (like pytest xfail strict)
+static int g_known = 0;
+static void KNOWN(bool cond, const string& msg)
+{
+    ++g_total;
+    if (!cond) { ++g_known; cout << "  [KNOWN] " << msg << endl; }
+    else { ++g_fail; cout << "  [FAIL] known problem is fixed now - make this a CHK: " << msg << endl; }
+}
 
 static void test_registry_equivalence()
 {
@@ -7008,6 +7018,362 @@ static void test_maha_pdc_profile_temp()
 }
 
 
+// ---- par transform problems from the code review --------------------------------------
+// each of these was a KNOWN check (the problem was there) and is a CHK now it is fixed, so
+// the problem cannot come back unnoticed
+
+// a small control file: par lines, tied lines, obs lines, obs groups, prior info lines
+// and ++ options, in the usual sections
+static void kt_write_pst(const string& name, const vector<string>& par_lines, const vector<string>& tied_lines,
+    const vector<string>& obs_lines, const vector<string>& obs_groups, const vector<string>& pi_lines,
+    const vector<string>& opts = vector<string>())
+{
+    ofstream f(name + ".pst");
+    f << "pcf" << endl
+      << "* control data" << endl
+      << "restart estimation" << endl
+      << par_lines.size() << " " << obs_lines.size() << " 1 " << pi_lines.size() << " " << obs_groups.size() << endl
+      << "1 1 single point 1 0 0" << endl
+      << "5.0 2.0 0.3 0.03 10" << endl
+      << "5.0 5.0 0.001" << endl
+      << "0.1" << endl
+      << "0 0.01 3 3 0.01 3" << endl
+      << "0 0 0" << endl
+      << "* parameter groups" << endl
+      << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+      << "* parameter data" << endl;
+    for (auto& l : par_lines) f << l << endl;
+    for (auto& l : tied_lines) f << l << endl;
+    f << "* observation groups" << endl;
+    for (auto& l : obs_groups) f << l << endl;
+    f << "* observation data" << endl;
+    for (auto& l : obs_lines) f << l << endl;
+    f << "* model command line" << endl
+      << "echo" << endl
+      << "* model input/output" << endl
+      << "x.tpl x.dat" << endl
+      << "y.ins y.dat" << endl;
+    if (pi_lines.size() > 0)
+    {
+        f << "* prior information" << endl;
+        for (auto& l : pi_lines) f << l << endl;
+    }
+    for (auto& l : opts) f << l << endl;
+}
+
+static void kt_load(Pest& p, const string& name, ofstream& frec)
+{
+    ifstream fin(name + ".pst");
+    p.process_ctl_file(fin, name + ".pst", frec);
+}
+
+static void kt_cleanup(const string& name)
+{
+    for (auto& ext : { string(".pst"), string(".rec"), string("_perf.log"), string(".csv") })
+        remove((name + ext).c_str());
+}
+
+// copying a Pest (or a ParamTransformSeq) shares the transform objects, so adding a fixed
+// par through the copy changes the original.  this is what SQP::seek_feasible does (it
+// means to change a throwaway copy) and what pestpp-da does with par cycle table values
+static void test_known_shared_fixed_transform()
+{
+    cout << "[a copied scenario shares its fixed transform with the original]" << endl;
+    string name = "selftest_kt_shared";
+    kt_write_pst(name, { "p1 none relative 1.0 0.1 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 0.1 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    {
+        // the seek_feasible pattern: copy the scenario, take its transform seq, fix a par
+        Pest copy = p;
+        ParamTransformSeq pts = copy.get_base_par_tran_seq_4_mod();
+        pts.get_fixed_ptr_4_mod()->insert("P2", 2.0);
+    }
+    Parameters pars = p.get_ctl_parameters();
+    p.get_base_par_tran_seq().ctl2numeric_ip(pars);
+    CHK(pars.find("P2") != pars.end(),
+        "fixing P2 in a copied scenario leaves P2 adjustable in the original (SQP.cpp:5354, DaCycleDriver.cpp:216)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+// prior info constraints in mou (feasibility sort) and sqp (ensemble violations) are worked
+// out on numeric (log10) values for log dec vars, so log is taken twice.  pi1 is
+// log10(x1) <= -0.5: x1 = 0.1 is feasible, x1 = 1 and x1 = 5 are not
+static void test_known_pi_constraint_log_dec_var()
+{
+    cout << "[prior info constraints on log dec vars are evaluated in numeric space]" << endl;
+    string name = "selftest_kt_pilog";
+    kt_write_pst(name, { "x1 log factor 1.0 0.01 100.0 pg 1.0 0.0 1",
+                         "x2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" },
+                 {}, { "obj1 0.0 1.0 l_obj", "obj2 0.0 1.0 l_obj" }, { "l_obj", "l_pi" },
+                 { "pi1 1.0 * log(x1) = -0.5 1.0 l_pi" });
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    FileManager fm(name);
+    ofstream& frec = fm.open_ofile_ext("rec");
+    Pest p;
+    kt_load(p, name, frec);
+    OutputFileWriter ofw(fm, p);
+    Constraints c(p, &fm, ofw, pfm);
+    vector<string> dv_names{ "X1", "X2" };
+    c.initialize(dv_names, numeric_limits<double>::max());
+    // initialize also adds the dec var bounds as prior info constraints (_lb_x1, _ub_x1, ...),
+    // and they go through the same evaluation
+    const vector<string>& pinames = p.get_ctl_ordered_pi_names();
+    CHK(find(pinames.begin(), pinames.end(), "PI1") != pinames.end() && c.num_pi_constraints() == 5,
+        "pi1 plus the four dec var bound constraints are read: " + to_string(c.num_pi_constraints()));
+
+    std::mt19937 rgen(11);
+    vector<string> rnames{ "M0", "M1", "M2" };
+    vector<string> onames{ "OBJ1", "OBJ2" };
+    Eigen::MatrixXd om(3, 2);
+    om << -1.0, -3.0,
+          -2.0, -2.0,
+          -3.0, -1.0;
+    Eigen::MatrixXd dm(3, 2);
+    dm << 0.1, 0.5,
+          1.0, 0.5,
+          5.0, 0.5;
+
+    // mou: dp is held in numeric space, as pestpp-mou holds it
+    {
+        vector<string> obj_names{ "OBJ1", "OBJ2" }, obs_obj_names{ "OBJ1", "OBJ2" }, empty;
+        map<string, double> obj_dir_mult;
+        map<string, string> ppd_obj_to_sd;
+        ParetoObjectives po(p, fm, &pfm);
+        po.set_prob_pareto(false);
+        po.set_pointers(obj_names, obs_obj_names, empty, empty, empty, obj_dir_mult, ppd_obj_to_sd);
+        ObservationEnsemble op(&p, &rgen, om, rnames, onames);
+        ParameterEnsemble dp(&p, &rgen, dm, rnames, dv_names);
+        dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+        po.get_nsga2_pareto_dominance(0, op, dp, &c, false, false);
+        // in numeric space x1 = 0.1 is -1, which fails the bound constraint x1 >= 0.01, and
+        // x1 = 1 is 0, so log10 gives -inf and pi1 reads as met
+        CHK(po.get_num_feasible() == 1,
+            "mou: only x1 = 0.1 is feasible (in bounds and meets log10(x1) <= -0.5), got " +
+            to_string(po.get_num_feasible()) + " feasible (MOEA.cpp:590)");
+    }
+    // sqp: the ensemble violations map moves the pars to numeric space itself
+    {
+        ObservationEnsemble oe(&p, &rgen, om, rnames, onames);
+        ParameterEnsemble pe(&p, &rgen, dm, rnames, dv_names);
+        map<string, map<string, double>> vmap = c.get_ensemble_violations_map(pe, oe);
+        bool m1 = (vmap.find("M1") != vmap.end()) && (vmap.at("M1").find("PI1") != vmap.at("M1").end());
+        CHK(m1, "sqp: x1 = 1 violates log10(x1) <= -0.5 (constraints.cpp:4004)");
+        // x1 = 0.1 is inside its bounds [0.01, 100] and meets pi1, so nothing is violated.  in
+        // numeric space it is -1, which fails the bound constraint x1 >= 0.01
+        bool m0_clean = (vmap.find("M0") != vmap.end());
+        string m0_list;
+        if (m0_clean)
+            for (auto& v : vmap.at("M0"))
+                if ((v.first == "PI1") || (v.first.find("_LB_") == 0) || (v.first.find("_UB_") == 0))
+                {
+                    m0_clean = false;
+                    m0_list += " " + v.first;
+                }
+        CHK(m0_clean, "sqp: x1 = 0.1 violates no prior info or bound constraint, got:" + m0_list + " (constraints.cpp:4004)");
+    }
+    for (const string& tag : { string("rec"), POP_SUM_TAG, ARC_SUM_TAG, ARC_TRIM_SUM_TAG })
+    {
+        fm.close_file(tag);
+        remove(fm.build_filename(tag).c_str());
+    }
+    flog.close();
+    kt_cleanup(name);
+}
+
+// the parent's effective bounds from a tied child ignore the tie ratio.  child = ratio *
+// parent, so the child's lower bound limits the parent at child_lb / ratio
+static void test_known_tied_effective_bounds()
+{
+    cout << "[tied effective bounds ignore the tie ratio]" << endl;
+    string name = "selftest_kt_tied";
+    // p2 = 10 * p1, p2 >= 50 so p1 >= 5.  p4 = 0.1 * p3, p4 >= 0.5 so p3 >= 5
+    kt_write_pst(name, { "p1 none relative 10.0 1.0 100.0 pg 1.0 0.0 1",
+                         "p2 tied relative 100.0 50.0 1000.0 pg 1.0 0.0 1",
+                         "p3 none relative 10.0 1.0 100.0 pg 1.0 0.0 1",
+                         "p4 tied relative 1.0 0.5 10.0 pg 1.0 0.0 1" },
+                 { "p2 p1", "p4 p3" }, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    Parameters pars = p.get_ctl_parameters();
+    pair<Parameters, Parameters> b = p.get_effective_ctl_lower_upper_bnd(pars);
+    double lb1 = b.first.get_rec("P1"), lb3 = b.first.get_rec("P3");
+    CHK(abs(lb1 - 5.0) < 1.0e-9, "ratio 10: p1 lower bound should be 5, got " + to_string(lb1) + " (Pest.cpp:1900)");
+    CHK(abs(lb3 - 5.0) < 1.0e-9, "ratio 0.1: p3 lower bound should be 5, got " + to_string(lb3) + " (Pest.cpp:1900)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+// the change limit check in the ies lambda tests puts fixed pars back in and checks them
+// too.  a fixed par at 0 gives a zero scaling factor and the upgrade throws
+static void test_known_chglim_fixed_zero()
+{
+    cout << "[change limits on an ensemble with a fixed par at 0]" << endl;
+    string name = "selftest_kt_chglim";
+    kt_write_pst(name, { "p1 none factor 1.0 0.1 10.0 pg 1.0 0.0 1",
+                         "pf fixed factor 0.0 -1.0 1.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    std::mt19937 rgen(3);
+    vector<string> rnames{ "R0" }, vnames{ "P1" };
+    Eigen::MatrixXd up(1, 1), last(1, 1);
+    up << 1.5;
+    last << 1.0;
+    ParameterEnsemble pe(&p, &rgen, up, rnames, vnames);
+    ParameterEnsemble other(&p, &rgen, last, rnames, vnames);
+    bool threw = false;
+    string what;
+    try { pe.enforce_change_limits_and_bounds(&pfm, other); }
+    catch (exception& e) { threw = true; what = e.what(); }
+    CHK(!threw, "a 1.0 -> 1.5 move of p1 should pass with fixed pf = 0 in the control file" +
+        (threw ? " - threw: " + what.substr(0, 120) : string("")) + " (Pest.cpp:1664)");
+    frec.close();
+    flog.close();
+    kt_cleanup(name);
+}
+
+// the bound scaling skips a par within an absolute 0.001 of its bound, so a par whose whole
+// range is below 1e-3 is clipped alone and the rest of the upgrade is not scaled back.  the
+// same move in bigger units is scaled back along the upgrade
+static void test_known_bound_tolerance_units()
+{
+    cout << "[bound scaling uses an absolute 0.001 tolerance]" << endl;
+    string name = "selftest_kt_bndtol";
+    kt_write_pst(name, { "p1 none relative 5.0e-5 1.0e-6 1.0e-4 pg 1.0 0.0 1",
+                         "p2 none relative 5.0 1.0 10.0 pg 1.0 0.0 1",
+                         "p3 none relative 0.5 0.01 1.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    // the move that hits the bound goes 18x past it in both cases, so the whole upgrade
+    // should be scaled by (ub - last) / (proposed - last) = 1/17
+    double sf = 1.0 / 17.0;
+    {
+        // big units: p3 goes 0.5 -> 9.0 against ub 1.0
+        Parameters up, last;
+        up.insert("P3", 9.0); up.insert("P2", 6.0);
+        last.insert("P3", 0.5); last.insert("P2", 5.0);
+        p.enforce_par_limits(&pfm, up, last, false, true);
+        CHK(abs(up.get_rec("P2") - (5.0 + sf)) < 1.0e-6,
+            "big units: p2 is scaled back with the rest of the upgrade, got " + to_string(up.get_rec("P2")));
+    }
+    {
+        // small units: p1 goes 5e-5 -> 9e-4 against ub 1e-4, the same move in other units
+        Parameters up, last;
+        up.insert("P1", 9.0e-4); up.insert("P2", 6.0);
+        last.insert("P1", 5.0e-5); last.insert("P2", 5.0);
+        p.enforce_par_limits(&pfm, up, last, false, true);
+        CHK(abs(up.get_rec("P2") - (5.0 + sf)) < 1.0e-6,
+            "small units: p2 should be scaled back the same way, got " + to_string(up.get_rec("P2")) + " (Pest.cpp:1768)");
+    }
+    frec.close();
+    flog.close();
+    kt_cleanup(name);
+}
+
+// per-realization fixed values are held in model space (scale and offset applied), but the
+// 'base' entry is put in from the control file values without them
+static void test_known_base_fixed_model_space()
+{
+    cout << "[the base realization's fixed values skip scale and offset]" << endl;
+    string name = "selftest_kt_basefix";
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "pf fixed relative 3.0 0.0 10.0 pg 2.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    {
+        ofstream f(name + ".csv");
+        f << "real_name,p1,pf" << endl << "r0,1.5,4.0" << endl << "r1,2.0,5.0" << endl;
+    }
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    std::mt19937 rgen(5);
+    ParameterEnsemble pe(&p, &rgen);
+    pe.from_csv(name + ".csv");
+    string r0 = pe.get_real_names()[0];
+    double v0 = -1.0, vb = -1.0;
+    bool h0 = pe.get_fixed_info().get_fixed_value("PF", r0, v0);
+    bool hb = pe.get_fixed_info().get_fixed_value("PF", BASE_REAL_NAME, vb);
+    CHK(h0 && abs(v0 - 8.0) < 1.0e-9, "a realization's fixed value is held in model space (4 * scale 2 = 8), got " + to_string(v0));
+    CHK(hb && abs(vb - 6.0) < 1.0e-9, "base fixed value should be in model space too (3 * scale 2 = 6), got " +
+        to_string(vb) + " (Ensemble.cpp:3262)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+// replacing one fixed par's values (the pestpp-da state transfer) clears every other fixed
+// par's per-realization values
+static void test_known_replace_fixed_wipes_others()
+{
+    cout << "[replacing one fixed par's values wipes the other fixed pars]" << endl;
+    string name = "selftest_kt_replfix";
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "pf1 fixed relative 3.0 0.0 10.0 pg 1.0 0.0 1",
+                         "pf2 fixed relative 4.0 0.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    {
+        ofstream f(name + ".csv");
+        f << "real_name,p1,pf1,pf2" << endl << "r0,1.5,3.5,5.5" << endl << "r1,2.0,3.6,6.5" << endl;
+    }
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    std::mt19937 rgen(5);
+    ParameterEnsemble pe(&p, &rgen);
+    pe.from_csv(name + ".csv");
+    string r0 = pe.get_real_names()[0];
+    double v = -1.0;
+    CHK(pe.get_fixed_info().get_fixed_value("PF2", r0, v) && abs(v - 5.5) < 1.0e-9, "pf2 starts with its csv value 5.5");
+    Eigen::MatrixXd mat(2, 1);
+    mat << 9.0, 9.5;
+    bool threw = false;
+    try { pe.replace_col_vals_and_fixed(vector<string>{ "PF1" }, mat); }
+    catch (exception& e) { threw = true; cout << "  threw: " << e.what() << endl; }
+    CHK(!threw, "replace_col_vals_and_fixed for pf1 runs");
+    v = -1.0;
+    bool has = pe.get_fixed_info().get_fixed_value("PF2", r0, v);
+    CHK(has && abs(v - 5.5) < 1.0e-9, "pf2 should keep its value 5.5 after pf1 is replaced, got " +
+        (has ? to_string(v) : string("nothing")) + " (Ensemble.cpp:3525)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+// SCALE = 0 is accepted: the model then always gets just the offset, and every model to ctl
+// back-transform divides by 0.  the scale/offset checks read the values before they are set
+static void test_known_scale_zero_accepted()
+{
+    cout << "[a par with scale 0 is accepted]" << endl;
+    string name = "selftest_kt_scale0";
+    kt_write_pst(name, { "p1 none relative 1.0 0.1 10.0 pg 0.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    bool threw = false;
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        p.check_inputs(frec);
+    }
+    catch (exception&) { threw = true; }
+    CHK(threw, "scale 0 for an adjustable par should be an input error (Pest.cpp:2984)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -7099,6 +7465,16 @@ int main()
     run_test(test_maha_pdc_noise_needed, "test_maha_pdc_noise_needed");
     run_test(test_maha_pdc_ies, "test_maha_pdc_ies");
     run_test(test_maha_pdc_profile_temp, "test_maha_pdc_profile_temp");
+    run_test(test_known_shared_fixed_transform, "test_known_shared_fixed_transform");
+    run_test(test_known_pi_constraint_log_dec_var, "test_known_pi_constraint_log_dec_var");
+    run_test(test_known_tied_effective_bounds, "test_known_tied_effective_bounds");
+    run_test(test_known_chglim_fixed_zero, "test_known_chglim_fixed_zero");
+    run_test(test_known_bound_tolerance_units, "test_known_bound_tolerance_units");
+    run_test(test_known_base_fixed_model_space, "test_known_base_fixed_model_space");
+    run_test(test_known_replace_fixed_wipes_others, "test_known_replace_fixed_wipes_others");
+    run_test(test_known_scale_zero_accepted, "test_known_scale_zero_accepted");
+    if (g_known > 0)
+        cout << "\npestpp-selftest: " << g_known << " known problem(s) still there (listed as [KNOWN] above)" << endl;
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;

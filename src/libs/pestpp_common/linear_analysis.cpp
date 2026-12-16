@@ -312,7 +312,7 @@ void LinearAnalysis::glm_iter_fosm(ModelRun& optimum_run, OutputFileWriter& outp
 		"'" << endl << endl;
 
 	//write a parameter prior and posterior summary to the rec file
-	const ParamTransformSeq trans = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& trans = pest_scenario.get_base_par_tran_seq();
 	Parameters pars = pest_scenario.get_ctl_parameters();
 	ss.str("");
 	if (iter != -999)

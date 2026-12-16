@@ -168,13 +168,19 @@ map<string, map<string, double>> ParetoObjectives::get_member_struct(Observation
 		PriorInformation* pi_ptr = pest_scenario.get_prior_info_ptr();
 		
 		pair<double, double> pi_res_sim;
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		vector<string> pnames = dp.get_var_names();
+		// the member goes on top of the matching base values (numeric or ctl), then back to
+		// ctl values.  going back on the ctl pars themselves takes 10^ of the other log pars
+		bool is_num = dp.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+		Parameters base_pars = pest_scenario.get_ctl_parameters();
+		if (is_num)
+			pts.ctl2numeric_ip(base_pars);
 		for (auto real_name : real_names)
 		{
-			Parameters pars = pest_scenario.get_ctl_parameters(); 
+			Parameters pars = base_pars;
 			pars.update_without_clear(pnames, dp.get_real_vector(real_name));
-			if (dp.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+			if (is_num)
 				pts.numeric2ctl_ip(pars);
 			for (auto obj_name : *pi_obj_names_ptr)
 			{
@@ -564,7 +570,14 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
             map<string, double> violations;
             double vsum;
             Observations obs = pest_scenario.get_ctl_observations();
-            Parameters pars = pest_scenario.get_ctl_parameters();
+            // prior info equations are written in ctl values and dp is often held in numeric
+            // (log10) values here, so each member goes on top of the matching base values and
+            // back to ctl values
+            bool dp_is_num = dp.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+            const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+            Parameters base_pars = pest_scenario.get_ctl_parameters();
+            if (dp_is_num)
+                pts.ctl2numeric_ip(base_pars);
             vector<string> onames = op.get_var_names(), pnames = dp.get_var_names();
             set<string> obs_obj_set(obs_obj_names_ptr->begin(), obs_obj_names_ptr->end());
 			set<string> obs_obj_sd_set(obs_obj_sd_names_ptr->begin(), obs_obj_sd_names_ptr->end());
@@ -586,7 +599,10 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
                     if (obs_obj_set.find(v.first) == end)
                         vsum += pow(v.second * oi->get_weight(v.first), 2);
                 }
+                Parameters pars = base_pars;
                 pars.update_without_clear(pnames, dp.get_real_vector(real_name));
+                if (dp_is_num)
+                    pts.numeric2ctl_ip(pars);
                 violations = constraints_ptr->get_unsatified_pi_constraints(pars, 0.0);
                 end = pi_obj_set.end();
                 for (const auto& v : violations) {
@@ -2157,7 +2173,7 @@ map<string, map<string, double>> MOEA::get_obj_func_summary_stats(ParameterEnsem
 	var_map = _dp.get_var_map();
 	vector<string> dp_names = _dp.get_var_names();
 	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 	pts.ctl2numeric_ip(pars);
 	_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
 	Eigen::VectorXd vec;
@@ -3332,7 +3348,7 @@ int MOEA::initialize_prepare()
 		message(0, "'noptmax'=0, running control file parameter values and quitting");
 
 		Parameters pars = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		pts.ctl2numeric_ip(pars);
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), pest_scenario.get_ctl_ordered_adj_par_names());
@@ -3482,7 +3498,7 @@ int MOEA::initialize_prepare()
 		Parameters pars;
 		vector<double> mv = dp.get_mean_stl_var_vector();
 		pars.update(dp.get_var_names(), dp.get_mean_stl_var_vector());
-		ParamTransformSeq pts = dp.get_par_transform();
+		const ParamTransformSeq& pts = dp.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), dp.get_var_names());
@@ -5789,7 +5805,7 @@ ParameterEnsemble MOEA::generate_simplex_population(int num_members, ParameterEn
     int i_last;
     Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
     Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
-    ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+    const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
     bts.ctl2numeric_ip(lbnd);
     bts.ctl2numeric_ip(ubnd);
 
@@ -5903,7 +5919,7 @@ ParameterEnsemble MOEA::generate_diffevol_population(int num_members, ParameterE
 		adaptive_cr = true;
 	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
-	ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
 	bts.ctl2numeric_ip(lbnd);
 	bts.ctl2numeric_ip(ubnd);
 	int tries = 0;

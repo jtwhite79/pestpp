@@ -5353,7 +5353,7 @@ pair<Parameters, Observations> save_real_par_rei(Pest& pest_scenario, ParameterE
 
 	if (vmap.find(tag) != vmap.end())
 	{
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		Parameters pars;
 		pars.update(pe.get_var_names(), eigenvec_2_stlvec(pe.get_real_vector(tag)));
 		if (pe.get_trans_status() == ParameterEnsemble::transStatus::NUM) {
@@ -6386,7 +6386,7 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
             return 0;
         }
 
-        ParamTransformSeq pts = pe.get_par_transform();
+        const ParamTransformSeq& pts = pe.get_par_transform();
 		
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		if (cycle == NetPackage::NULL_DA_CYCLE)
@@ -7154,7 +7154,7 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
         }
 
 
-        ParamTransformSeq pts = pe.get_par_transform();
+        const ParamTransformSeq& pts = pe.get_par_transform();
 
         ParameterEnsemble _pe(&pest_scenario, &rand_gen);
         _pe.reserve(vector<string>(), pe.get_shared_var_names());
@@ -8489,7 +8489,7 @@ void EnsembleMethod::transfer_dynamic_state_from_oe_to_initial_pe(ParameterEnsem
 			par2col_map[par_dyn_state_names[i]] = i;
 
 		ParameterEnsemble::transStatus org_status = _pe.get_trans_status();
-		ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
 		Eigen::MatrixXd mat = _oe.get_eigen(vector<string>(), obs_dyn_state_names);
 		stringstream ss;
 		ss << "transferring " << obs_dyn_state_names.size() << " dynamic states from obs to par ensemble for " << _pe.shape().first << " realizations";
@@ -8552,7 +8552,7 @@ void EnsembleMethod::transfer_dynamic_state_from_oe_to_final_pe(ParameterEnsembl
             par2col_map[final_par_dyn_state_names[i]] = i;
 
         ParameterEnsemble::transStatus org_status = _pe.get_trans_status();
-        ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+        const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
         Eigen::MatrixXd mat = _oe.get_eigen(vector<string>(), final_obs_dyn_state_names);
 
         if (org_status == ParameterEnsemble::transStatus::NUM)

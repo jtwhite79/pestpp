@@ -2467,7 +2467,7 @@ ParameterEnsemble::ParameterEnsemble(Pest* _pest_scenario_ptr):
 void ParameterEnsemble::draw_uniform(int num_reals, vector<string> par_names, PerformanceLog* plog, int level, ofstream& frec)
 {
 	var_names = par_names;
-	ParamTransformSeq ptrans = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& ptrans = pest_scenario_ptr->get_base_par_tran_seq();
 	Parameters lb = pest_scenario_ptr->get_ctl_parameter_info().get_low_bnd(par_names);
 	Parameters ub = pest_scenario_ptr->get_ctl_parameter_info().get_up_bnd(par_names);
 	ptrans.ctl2numeric_ip(lb);
@@ -3260,6 +3260,13 @@ void ParameterEnsemble::save_fixed(vector<string>& fixed_names)
 	{
 		const Parameters& pars = pest_scenario_ptr->get_ctl_parameters();
 		v = pars.get_data_eigen_vec(fixed_names);
+		// held in model values (scale and offset on), like every other realization above
+		const ParameterInfo* pinfo = &pest_scenario_ptr->get_ctl_parameter_info();
+		for (int i = 0; i < fixed_names.size(); i++)
+		{
+			const ParameterRec* prec = pinfo->get_parameter_rec_ptr(fixed_names[i]);
+			v[i] = v[i] * prec->scale + prec->offset;
+		}
 		pfinfo.add_realization(BASE_REAL_NAME, v, fixed_names);
 		/*for (auto fname : fixed_names)
 		{
@@ -3292,7 +3299,7 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 	Eigen::VectorXd other_real;
 	double init_norm, shrunk_norm;
 	map<string, double> norm_map;
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	for (int i = 0; i < reals.rows(); i++)
 	{
@@ -3343,7 +3350,7 @@ map<string,double> ParameterEnsemble::enforce_bounds(PerformanceLog* plog, bool 
 	double init_norm, shrunk_norm;
 	Parameters base = pest_scenario_ptr->get_ctl_parameters();
 	Eigen::VectorXd base_vec = base.get_data_eigen_vec(var_names);
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	//fancy vector shrinking style enforcement
 	if (shrink)
@@ -3523,7 +3530,9 @@ void ParameterEnsemble::replace_col_vals_and_fixed(const vector<string>& other_v
 
 		vector<string> fixed_names(found.begin(),found.end());
 
-		pfinfo.set_fixed_names(fixed_names);
+		// add these to the fixed pars already held - set_fixed_names would clear the
+		// per-realization values of every other fixed par
+		pfinfo.add_fixed_names(fixed_names);
 		pfinfo.update_realizations(other_var_names, real_names, mat);
 
 		//update the other_varmap and the other mat
@@ -5825,6 +5834,18 @@ void FixedParInfo::fill_fixed(map<string, double>& fixed_map, vector<string>& rn
 }
 
 
+
+void FixedParInfo::add_fixed_names(const vector<string>& _fixed_names)
+{
+	for (auto& name : _fixed_names)
+	{
+		if (fixed_info.find(name) != fixed_info.end())
+			continue;
+		fixed_names.push_back(name);
+		fixed_info[name] = map<string, double>();
+	}
+	initialized = true;
+}
 
 /**
  * @brief Initialize.
