@@ -1605,6 +1605,10 @@ void InstructionFile::read_output_file(const string& output_filename, Observatio
 			if (token[0] == 'L')
 			{
 				execute_line_advance(token, out_line, f_out);
+				//a line advance fixes the line, so a secondary marker after it is searched for
+				//on this line only.  left true, a missed marker started the instruction line
+				//over: the line advance ran again and a later match was read with no error
+				all_markers_so_far = false;
 			}
 			else if (token[0] == 'W')
 			{

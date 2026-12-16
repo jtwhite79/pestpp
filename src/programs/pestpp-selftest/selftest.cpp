@@ -30,6 +30,7 @@
 #include "../../libs/pestpp_common/Localizer.h"
 #include "../../libs/pestpp_common/SVDPackage.h"
 #include "../../libs/run_managers/yamr/RunManagerPanther.h"
+#include "../../libs/run_managers/serial/RunManagerSerial.h"
 #include "config_os.h"
 #include "pest_data_structs.h"
 #include "Pest.h"
@@ -40,6 +41,7 @@
 #include "EnsembleView.h"
 #include "EnsembleMethodUtils.h"
 #include "EnsembleSmoother.h"
+#include "DaCycleDriver.h"
 #include "MOEA.h"
 #include "SQP.h"
 #include "model_interface.h"
@@ -50,6 +52,8 @@
 #include "SVDSolver.h"
 #include "SVDPackage.h"
 #include "Regularization.h"
+#include "GLM.h"
+#include "QSqrtMatrix.h"
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -147,6 +151,13 @@ struct MouProbe : public MOEA
     MouMateType        p_mattype()   { return get_mattype(); }
     vector<MouGenType> p_gen_types() { return get_gen_types(); }
     bool               p_risk_obj() const { return get_risk_obj(); }
+    // the two sbx children for one dec var, straight from the routine sbx_new uses
+    pair<double, double> p_sbx_children(double p1, double p2, double lbnd, double ubnd, double eta, double rnd)
+    {
+        double c1 = 0.0, c2 = 0.0;
+        get_sbx_child_values(p1, p2, lbnd, ubnd, eta, rnd, c1, c2);
+        return make_pair(c1, c2);
+    }
 };
 
 struct SqpProbe : public SeqQuadProgram
@@ -164,16 +175,6 @@ static void CHK(bool cond, const string& msg)
 {
     ++g_total;
     if (!cond) { ++g_fail; cout << "  [FAIL] " << msg << endl; }
-}
-// a check for a known problem that is not fixed yet.  cond is the right behavior.  while
-// the problem is still there it is listed as KNOWN and does not fail the selftest.  once it
-// is fixed the check fails, so it gets turned into a plain CHK (like pytest xfail strict)
-static int g_known = 0;
-static void KNOWN(bool cond, const string& msg)
-{
-    ++g_total;
-    if (!cond) { ++g_known; cout << "  [KNOWN] " << msg << endl; }
-    else { ++g_fail; cout << "  [FAIL] known problem is fixed now - make this a CHK: " << msg << endl; }
 }
 
 static void test_registry_equivalence()
@@ -7019,8 +7020,7 @@ static void test_maha_pdc_profile_temp()
 
 
 // ---- par transform problems from the code review --------------------------------------
-// each of these was a KNOWN check (the problem was there) and is a CHK now it is fixed, so
-// the problem cannot come back unnoticed
+// each of these showed the problem before its fix, so the problem cannot come back unnoticed
 
 // a small control file: par lines, tied lines, obs lines, obs groups, prior info lines
 // and ++ options, in the usual sections
@@ -7076,7 +7076,7 @@ static void kt_cleanup(const string& name)
 // copying a Pest (or a ParamTransformSeq) shares the transform objects, so adding a fixed
 // par through the copy changes the original.  this is what SQP::seek_feasible does (it
 // means to change a throwaway copy) and what pestpp-da does with par cycle table values
-static void test_known_shared_fixed_transform()
+static void test_shared_fixed_transform()
 {
     cout << "[a copied scenario shares its fixed transform with the original]" << endl;
     string name = "selftest_kt_shared";
@@ -7103,7 +7103,7 @@ static void test_known_shared_fixed_transform()
 // prior info constraints in mou (feasibility sort) and sqp (ensemble violations) are worked
 // out on numeric (log10) values for log dec vars, so log is taken twice.  pi1 is
 // log10(x1) <= -0.5: x1 = 0.1 is feasible, x1 = 1 and x1 = 5 are not
-static void test_known_pi_constraint_log_dec_var()
+static void test_pi_constraint_log_dec_var()
 {
     cout << "[prior info constraints on log dec vars are evaluated in numeric space]" << endl;
     string name = "selftest_kt_pilog";
@@ -7188,7 +7188,7 @@ static void test_known_pi_constraint_log_dec_var()
 
 // the parent's effective bounds from a tied child ignore the tie ratio.  child = ratio *
 // parent, so the child's lower bound limits the parent at child_lb / ratio
-static void test_known_tied_effective_bounds()
+static void test_tied_effective_bounds()
 {
     cout << "[tied effective bounds ignore the tie ratio]" << endl;
     string name = "selftest_kt_tied";
@@ -7212,7 +7212,7 @@ static void test_known_tied_effective_bounds()
 
 // the change limit check in the ies lambda tests puts fixed pars back in and checks them
 // too.  a fixed par at 0 gives a zero scaling factor and the upgrade throws
-static void test_known_chglim_fixed_zero()
+static void test_chglim_fixed_zero()
 {
     cout << "[change limits on an ensemble with a fixed par at 0]" << endl;
     string name = "selftest_kt_chglim";
@@ -7245,7 +7245,7 @@ static void test_known_chglim_fixed_zero()
 // the bound scaling skips a par within an absolute 0.001 of its bound, so a par whose whole
 // range is below 1e-3 is clipped alone and the rest of the upgrade is not scaled back.  the
 // same move in bigger units is scaled back along the upgrade
-static void test_known_bound_tolerance_units()
+static void test_bound_tolerance_units()
 {
     cout << "[bound scaling uses an absolute 0.001 tolerance]" << endl;
     string name = "selftest_kt_bndtol";
@@ -7286,7 +7286,7 @@ static void test_known_bound_tolerance_units()
 
 // per-realization fixed values are held in model space (scale and offset applied), but the
 // 'base' entry is put in from the control file values without them
-static void test_known_base_fixed_model_space()
+static void test_base_fixed_model_space()
 {
     cout << "[the base realization's fixed values skip scale and offset]" << endl;
     string name = "selftest_kt_basefix";
@@ -7316,7 +7316,7 @@ static void test_known_base_fixed_model_space()
 
 // replacing one fixed par's values (the pestpp-da state transfer) clears every other fixed
 // par's per-realization values
-static void test_known_replace_fixed_wipes_others()
+static void test_replace_fixed_wipes_others()
 {
     cout << "[replacing one fixed par's values wipes the other fixed pars]" << endl;
     string name = "selftest_kt_replfix";
@@ -7353,7 +7353,7 @@ static void test_known_replace_fixed_wipes_others()
 
 // SCALE = 0 is accepted: the model then always gets just the offset, and every model to ctl
 // back-transform divides by 0.  the scale/offset checks read the values before they are set
-static void test_known_scale_zero_accepted()
+static void test_scale_zero_accepted()
 {
     cout << "[a par with scale 0 is accepted]" << endl;
     string name = "selftest_kt_scale0";
@@ -7371,6 +7371,1829 @@ static void test_known_scale_zero_accepted()
     CHK(threw, "scale 0 for an adjustable par should be an input error (Pest.cpp:2984)");
     frec.close();
     kt_cleanup(name);
+}
+
+
+// ---- other high findings from the code review -----------------------------------------
+// each of these showed the problem before its fix, so the problem cannot come back unnoticed
+
+// a std_multiplier line in a .unc standard_deviation block is ignored, because the
+// multiplier is reset for every line.  std 1 with a multiplier of 2 is a variance of 4
+static void test_unc_std_multiplier()
+{
+    cout << "[the std_multiplier line in a .unc standard_deviation block]" << endl;
+    string fname = "selftest_kt_stdmlt.unc";
+    {
+        ofstream f(fname);
+        f << "START STANDARD_DEVIATION" << endl
+          << "std_multiplier 2.0" << endl
+          << "p1 1.0" << endl
+          << "p2 0.5" << endl
+          << "END STANDARD_DEVIATION" << endl;
+    }
+    Covariance cov;
+    vector<string> names;
+    cov.from_uncertainty_file(fname, names);
+    Eigen::MatrixXd d = cov.e_ptr()->toDense();
+    CHK(d.rows() == 2, "two pars read from the std block, got " + to_string(d.rows()));
+    if (d.rows() == 2)
+    {
+        CHK(abs(d(0, 0) - 4.0) < 1.0e-10,
+            "std 1 with std_multiplier 2 should be a variance of 4, got " + to_string(d(0, 0)) + " (covariance.cpp:1626)");
+        CHK(abs(d(1, 1) - 1.0) < 1.0e-10,
+            "std 0.5 with std_multiplier 2 should be a variance of 1, got " + to_string(d(1, 1)) + " (covariance.cpp:1626)");
+    }
+    // the multiplier applies to the whole block, so it can come after the entries too
+    {
+        ofstream f(fname);
+        f << "START STANDARD_DEVIATION" << endl
+          << "p1 1.0" << endl
+          << "std_multiplier 3.0" << endl
+          << "p2 0.5" << endl
+          << "END STANDARD_DEVIATION" << endl;
+    }
+    Covariance cov2;
+    vector<string> names2;
+    cov2.from_uncertainty_file(fname, names2);
+    Eigen::MatrixXd d2 = cov2.e_ptr()->toDense();
+    CHK((d2.rows() == 2) && (abs(d2(0, 0) - 9.0) < 1.0e-10) && (abs(d2(1, 1) - 2.25) < 1.0e-10),
+        "std_multiplier 3 listed after p1 still applies to p1 (9) and p2 (2.25)");
+    remove(fname.c_str());
+}
+
+// the empirical prior covariance (ies_use_empirical_prior) is the mean of the squared
+// values, not the variance.  values 9, 10, 11 have a variance of 1 (n-1) or 2/3 (n)
+static void test_empirical_prior_variance()
+{
+    cout << "[the empirical diagonal covariance from an ensemble]" << endl;
+    string name = "selftest_kt_empvar";
+    kt_write_pst(name, { "p1 none relative 10.0 0.0 20.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    std::mt19937 rgen(1);
+    Eigen::MatrixXd m(3, 1);
+    m << 9.0, 10.0, 11.0;
+    ParameterEnsemble pe(&p, &rgen, m, { "R0", "R1", "R2" }, { "P1" });
+    Covariance cov = pe.get_diagonal_cov_matrix();
+    double v = cov.e_ptr()->coeff(0, 0);
+    CHK((abs(v - 1.0) < 1.0e-10) || (abs(v - 2.0 / 3.0) < 1.0e-10),
+        "values 9, 10, 11 should give a variance of 1 (or 2/3), got " + to_string(v) + " (Ensemble.cpp:575)");
+    frec.close();
+    kt_cleanup(name);
+}
+
+// stack-based chances store the offset for a greater_than constraint with the wrong sign.
+// the offset is added to the simulated value (get_constraint_map, the .rei files, opt's
+// convergence check), so it has to be the shifted value minus the simulated value, as the
+// fosm path stores it.  stack values 10..19, sim 15, risk 0.95: a less_than constraint
+// shifts to the high end of the stack, a greater_than one to the low end (10)
+static void test_stack_gt_offset_sign()
+{
+    cout << "[stack-based chance offset for a greater_than constraint]" << endl;
+    string name = "selftest_kt_stackgt";
+    kt_write_pst(name, { "x1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "u1 none relative 1.0 0.5 1.5 pu 1.0 0.0 1" },
+                 {}, { "cl 20.0 1.0 l_c", "cg 0.0 1.0 g_c" }, { "l_c", "g_c" }, {},
+                 { "++opt_risk(0.95)", "++opt_stack_size(5)", "++opt_dec_var_groups(pg)" });
+    {
+        // kt_write_pst writes one par group, so add pu by hand
+        ifstream fin(name + ".pst");
+        stringstream ss;
+        string line;
+        while (getline(fin, line))
+        {
+            if (line == "2 2 1 0 2")
+                line = "2 2 2 0 2";
+            ss << line << endl;
+            if (line == "pg relative 0.01 0.0 switch 2.0 parabolic")
+                ss << "pu relative 0.01 0.0 switch 2.0 parabolic" << endl;
+        }
+        fin.close();
+        ofstream fout(name + ".pst");
+        fout << ss.str();
+    }
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    FileManager fm(name);
+    ofstream& frec = fm.open_ofile_ext("rec");
+    Pest p;
+    kt_load(p, name, frec);
+    OutputFileWriter ofw(fm, p);
+    Constraints c(p, &fm, ofw, pfm);
+    vector<string> dv_names{ "X1" };
+    c.initialize(dv_names, numeric_limits<double>::max());
+    CHK(c.get_use_chance() && !c.get_use_fosm(), "stack-based chances are in use");
+
+    std::mt19937 rgen(3);
+    vector<string> rnames, onames{ "CL", "CG" };
+    Eigen::MatrixXd sm(10, 2);
+    for (int i = 0; i < 10; i++)
+    {
+        rnames.push_back("S" + to_string(i));
+        sm(i, 0) = 10.0 + i;
+        sm(i, 1) = 10.0 + i;
+    }
+    ObservationEnsemble stack(&p, &rgen, sm, rnames, onames);
+    Observations sim;
+    sim.insert("CL", 15.0);
+    sim.insert("CG", 15.0);
+    Observations shifted = c.get_chance_shifted_constraints(sim, stack, 0.95);
+    CHK(abs(shifted.get_rec("CG") - 10.0) < 1.0e-10, "greater_than constraint shifts to the low end of the stack (10), got " +
+        to_string(shifted.get_rec("CG")));
+    // the +chance.rei file holds sim + offset for each constraint.  (get_constraint_map uses
+    // the same offset, but recomputes the shift from the stack runs, which this test has none of)
+    Parameters pars = p.get_ctl_parameters();
+    c.write_res_files(sim, pars, "kt", 0);
+    map<string, double> modelled;
+    {
+        ifstream fin(fm.build_filename("0.kt+chance.rei", false));
+        string line;
+        while (getline(fin, line))
+        {
+            vector<string> tokens;
+            pest_utils::tokenize(pest_utils::upper_cp(line), tokens);
+            if ((tokens.size() >= 4) && ((tokens[0] == "CL") || (tokens[0] == "CG")))
+                pest_utils::convert_ip(tokens[3], modelled[tokens[0]]);
+        }
+    }
+    CHK((modelled.find("CL") != modelled.end()) && (abs(modelled["CL"] - shifted.get_rec("CL")) < 1.0e-6),
+        "less_than: sim + offset is the shifted value " + to_string(shifted.get_rec("CL")) + ", got " + to_string(modelled["CL"]));
+    CHK((modelled.find("CG") != modelled.end()) && (abs(modelled["CG"] - 10.0) < 1.0e-6),
+        "greater_than: sim + offset should be the shifted value 10, got " + to_string(modelled["CG"]) + " (constraints.cpp:1883)");
+    fm.close_file("rec");
+    flog.close();
+    vector<string> to_remove;
+    for (auto& f : filesystem::directory_iterator("."))
+    {
+        string fn = f.path().filename().string();
+        if (fn.find(name) == 0)
+            to_remove.push_back(fn);
+    }
+    for (auto& fn : to_remove)
+        remove(fn.c_str());
+}
+
+#ifndef _WIN32
+// the serial run manager: a run stopped by an observer's STOP_BATCH (or by pest.stp) is
+// stored as a good run with every output at the no-data value.  and the stop is never
+// cleared, so the next batch with the same observer runs nothing
+static void test_serial_stopped_run()
+{
+    cout << "[serial run manager: a run stopped mid-run, and the batch after it]" << endl;
+    const string tpl = "selftest_kt_stop.tpl", inp = "selftest_kt_stop.in", ins = "selftest_kt_stop.ins",
+        out = "selftest_kt_stop.out", script = "selftest_kt_stop.sh", stor = "selftest_kt_stop.rns",
+        flag = "selftest_kt_stop.flag";
+    { ofstream f(tpl); f << "ptf ~" << endl << "~ p1     ~" << endl; }
+    { ofstream f(ins); f << "pif ~" << endl << "l1 !o1!" << endl; }
+    // the model: the first run takes long enough to be stopped, the later ones do not
+    { ofstream f(script); f << "if [ ! -f " << flag << " ]; then touch " << flag << "; sleep 3; fi" << endl
+                            << "cp " << inp << " " << out << endl; }
+    remove(flag.c_str());
+    vector<string> par_names{ "P1" }, obs_names{ "O1" };
+    bool stop_now = true;
+    {
+        RunManagerSerial rm(vector<string>{ "sh " + script }, vector<string>{ tpl }, vector<string>{ inp },
+            vector<string>{ ins }, vector<string>{ out }, stor, filesystem::current_path().string(), 1,
+            false, "", 1, false, false);
+        rm.initialize(par_names, obs_names);
+        auto t0 = std::chrono::system_clock::now();
+        rm.set_progress_observer([&](const RunProgress&)
+        {
+            std::chrono::duration<double> el = std::chrono::system_clock::now() - t0;
+            return (stop_now && el.count() > 0.5) ? RunAction::STOP_BATCH : RunAction::CONTINUE;
+        });
+        Parameters pars;
+        pars.insert("P1", 1.5);
+        int id = rm.add_run(pars);
+        rm.run();
+        Parameters rp;
+        Observations ro;
+        bool ok = rm.get_run(id, rp, ro);
+        CHK(!ok, "a run stopped before its model finished should not be a good run, got a good run with o1 = " +
+            (ro.find("O1") != ro.end() ? to_string(ro.get_rec("O1")) : string("none")) + " (RunManagerSerial.cpp:217)");
+
+        // the next batch: the observer says carry on now, but it is the same observer
+        stop_now = false;
+        rm.reinitialize();
+        int id2 = rm.add_run(pars);
+        rm.run();
+        bool ok2 = rm.get_run(id2, rp, ro);
+        CHK(ok2 && (ro.find("O1") != ro.end()) && (abs(ro.get_rec("O1") - 1.5) < 1.0e-6),
+            "the batch after a STOP_BATCH should run when the observer says carry on (RunManagerSerial.cpp:165)");
+    }
+    for (const string& f : { tpl, inp, ins, out, script, stor, flag, string("run.info"), string("selftest_kt_stop.rnf") })
+        remove(f.c_str());
+}
+#endif
+
+// panther: a STOP_BATCH is never cleared by begin_batch() (RunManagerAbstract.h:243 says it
+// is), so through the api the next run_slice() breaks before listening and the batch loop
+// spins forever.  port 0 binds any free port
+struct PantherStopProbe : public RunManagerPanther
+{
+    using RunManagerPanther::RunManagerPanther;
+    void request_stop() { progress_stop_requested = true; }
+    bool stop_requested() const { return progress_stop_requested; }
+};
+static void test_panther_stop_batch_cleared()
+{
+    cout << "[panther: a STOP_BATCH is cleared when the next batch begins]" << endl;
+    string rmr = "selftest_kt_pstop.rmr", stor = "selftest_kt_pstop.rns";
+    {
+        ofstream frmr(rmr);
+        PantherStopProbe pm(stor, "0", frmr, 1, 1.15, 100.0, 1.0e30, false);
+        Parameters ip;
+        ip.insert("P1", 1.0);
+        Observations io;
+        io.insert("O1", 1.0);
+        pm.initialize(ip, io);
+        pm.request_stop();
+        pm.begin_batch();
+        CHK(!pm.stop_requested(), "begin_batch() should clear an earlier STOP_BATCH (RunManagerPanther.cpp:986)");
+    }
+    remove(rmr.c_str());
+    remove(stor.c_str()); remove("selftest_kt_pstop.rnf");
+}
+
+
+// a secondary marker that is not on the line a line advance moved to is an error.  it used
+// to start the instruction line over, so the line advance ran again and the marker was
+// searched for further down the file, and a later match was read with no error
+static void test_secondary_marker_after_line_advance()
+{
+    cout << "[instruction file: a secondary marker after a line advance searches that line only]" << endl;
+    const string ins_name = "selftest_kt_secmark.ins", out_name = "selftest_kt_secmark.out";
+    {
+        ofstream f(out_name);
+        f << "x" << endl << "a 1.0" << endl << "c" << endl << "b 2.0" << endl << "z" << endl;
+    }
+    auto read_o1 = [&](const string& ins_line, double& v) -> bool
+    {
+        { ofstream f(ins_name); f << "pif ~" << endl << ins_line << endl; }
+        InstructionFile ins(ins_name);
+        try { v = ins.read_output_file(out_name).get_rec("O1"); }
+        catch (const exception&) { return false; }
+        return true;
+    };
+    double v = -12345.0;
+    // l2 moves to "a 1.0", which has no b on it
+    bool read = read_o1("l2 ~b~ !o1!", v);
+    CHK(!read, "l2 ~b~ should be an error when b is not on that line, got o1 = " + to_string(v) + " (model_interface.cpp:1648)");
+    // the marker on the line the advance moved to still reads
+    v = -12345.0;
+    CHK(read_o1("l4 ~b~ !o1!", v) && (abs(v - 2.0) < 1.0e-10), "l4 ~b~ reads b's 2.0, got " + to_string(v));
+    // and further along the same line
+    v = -12345.0;
+    CHK(read_o1("l2 ~a~ !o1!", v) && (abs(v - 1.0) < 1.0e-10), "l2 ~a~ reads a's 1.0, got " + to_string(v));
+    // two markers at the start of the line: if the second is not on the line the first was
+    // found on, the search moves on to the next line with the first (as it always has)
+    { ofstream f(out_name); f << "a x" << endl << "a b 3.0" << endl; }
+    v = -12345.0;
+    CHK(read_o1("~a~ ~b~ !o1!", v) && (abs(v - 3.0) < 1.0e-10), "~a~ ~b~ moves on to the line with both, got " + to_string(v));
+    remove(ins_name.c_str());
+    remove(out_name.c_str());
+}
+
+
+// lets a test run the csv pre-read step, which is protected
+struct CsvProbe : public ParameterEnsemble
+{
+    using ParameterEnsemble::ParameterEnsemble;
+    pair<map<string, int>, map<string, int>> p_prepare_csv(const vector<string>& names, ifstream& csv, bool forgive)
+    {
+        return prepare_csv(names, csv, forgive);
+    }
+};
+
+// a csv ensemble with a realization name used twice.  from_csv sizes the matrix from the
+// names it found (held in a map, so the repeat counts once) and then writes every csv row
+// into it, so the last row lands past the end of the matrix before the row count is checked.
+// running from_csv on that file would corrupt memory, so this runs only the pre-read step
+// (prepare_csv) and checks the matrix size from_csv would get from it.  the same for a
+// transposed csv (ies_csv_by_reals false) with a repeated column name
+static void test_csv_dup_real_names()
+{
+    cout << "[a csv ensemble with a repeated realization name is caught before it is read]" << endl;
+    string name = "selftest_kt_csvdup";
+    kt_write_pst(name, { "p1 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 -10.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    std::mt19937 rgen(1);
+    string rcsv = name + ".byreal.csv", vcsv = name + ".byvar.csv";
+    {
+        ofstream f(rcsv);
+        f << "real_name,p1,p2" << endl << "r0,1.0,2.0" << endl << "r1,1.1,2.1" << endl << "r0,1.2,2.2" << endl;
+    }
+    {
+        ofstream f(vcsv);
+        f << "name,r0,r1,r0" << endl << "p1,1.0,1.1,1.2" << endl << "p2,2.0,2.1,2.2" << endl;
+    }
+    // what from_csv would size the matrix to (num_reals), and how many rows / columns
+    // of values it then writes
+    auto pre_read = [&](const string& csv_name, bool by_reals, size_t& nmat, size_t& nreal, string& msg)
+    {
+        p.get_pestpp_options_ptr()->set_ies_csv_by_reals(by_reals);
+        nmat = 0;
+        nreal = 0;
+        try
+        {
+            CsvProbe pe(&p, &rgen);
+            ifstream csv(csv_name);
+            auto info = pe.p_prepare_csv(p.get_ctl_ordered_par_names(), csv, false);
+            nmat = by_reals ? info.second.size() : info.first.size();
+            nreal = pe.get_real_names().size();
+            return false;
+        }
+        catch (const exception& e)
+        {
+            msg = e.what();
+            return true;
+        }
+    };
+    size_t nmat_r, nreal_r, nmat_v, nreal_v;
+    string msg_r, msg_v;
+    bool raised_r = pre_read(rcsv, true, nmat_r, nreal_r, msg_r);
+    bool raised_v = pre_read(vcsv, false, nmat_v, nreal_v, msg_v);
+    p.get_pestpp_options_ptr()->set_ies_csv_by_reals(true);
+
+    CHK(raised_r || nreal_r == 3, "by reals: the pre-read keeps all 3 realization names, got " + to_string(nreal_r));
+    CHK(raised_v || nreal_v == 3, "by vars: the pre-read keeps all 3 realization names, got " + to_string(nreal_v));
+    bool safe_r = raised_r || nmat_r == nreal_r;
+    bool safe_v = raised_v || nmat_v == nreal_v;
+    CHK(safe_r, "a csv with realization name r0 on two rows should raise an error before the rows are read; got no error "
+        "and a " + to_string(nmat_r) + "-row matrix for " + to_string(nreal_r) + " csv rows, so from_csv writes a row past its end "
+        "(Ensemble.cpp:3040, 2326)");
+    CHK(safe_v, "a transposed csv with realization name r0 in two columns should raise an error before it is read; got no "
+        "error and a " + to_string(nmat_v) + "-row matrix for " + to_string(nreal_v) + " csv columns, so from_csv writes a row "
+        "past its end (Ensemble.cpp:3042, 2400)");
+    // once the pre-read is safe, from_csv can be run and must raise an error
+    for (auto& c : { make_pair(rcsv, safe_r), make_pair(vcsv, safe_v) })
+    {
+        if (!c.second)
+            continue;
+        p.get_pestpp_options_ptr()->set_ies_csv_by_reals(c.first == rcsv);
+        bool fc_raised = false;
+        try
+        {
+            ParameterEnsemble pe(&p, &rgen);
+            pe.from_csv(c.first);
+        }
+        catch (const exception&)
+        {
+            fc_raised = true;
+        }
+        p.get_pestpp_options_ptr()->set_ies_csv_by_reals(true);
+        CHK(fc_raised, "from_csv raises an error for a repeated realization name in " + c.first);
+    }
+    frec.close();
+    remove(rcsv.c_str());
+    remove(vcsv.c_str());
+    kt_cleanup(name);
+}
+
+// a transposed par csv (ies_csv_by_reals false) with a row for a par that is not in the
+// control file.  the reader looks the row name up with var_map[name], which hands back
+// column 0 for a name it does not know, so that row's values are written over the first
+// par's values with no error
+static void test_csv_by_vars_unknown_row()
+{
+    cout << "[a transposed csv row for a par not in the control file does not overwrite another par]" << endl;
+    string name = "selftest_kt_csvbyvar";
+    kt_write_pst(name, { "p1 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 -1000.0 1000.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {}, { "++ies_csv_by_reals(false)" });
+    ofstream frec(name + ".rec");
+    Pest p;
+    kt_load(p, name, frec);
+    CHK(!p.get_pestpp_options().get_ies_csv_by_reals(), "++ies_csv_by_reals(false) was read");
+    std::mt19937 rgen(1);
+    string good_csv = name + ".good.csv", bad_csv = name + ".bad.csv";
+    {
+        ofstream f(good_csv);
+        f << "name,r0,r1,r2" << endl << "p1,1.0,1.1,1.2" << endl << "p2,2.0,2.1,2.2" << endl;
+    }
+    {
+        ofstream f(bad_csv);
+        f << "name,r0,r1,r2" << endl << "p1,1.0,1.1,1.2" << endl << "oldpar,100.0,100.1,100.2" << endl
+          << "p2,2.0,2.1,2.2" << endl;
+    }
+    // the largest difference between the p1 / p2 values read and the ones in the csv
+    auto read_err = [&](const string& csv_name, double& p1_err, double& p1_got, string& msg)
+    {
+        p1_err = -1.0;
+        p1_got = 0.0;
+        try
+        {
+            ParameterEnsemble pe(&p, &rgen);
+            pe.from_csv(csv_name);
+            const vector<string>& vn = pe.get_var_names();
+            int i1 = (int)(find(vn.begin(), vn.end(), "P1") - vn.begin());
+            int i2 = (int)(find(vn.begin(), vn.end(), "P2") - vn.begin());
+            const Eigen::MatrixXd& m = *pe.get_eigen_ptr();
+            if ((i1 >= (int)vn.size()) || (i2 >= (int)vn.size()) || (m.rows() != 3))
+                return 1.0e30;
+            double p2_err = 0.0;
+            p1_err = 0.0;
+            for (int r = 0; r < 3; r++)
+            {
+                p1_err = max(p1_err, abs(m(r, i1) - (1.0 + 0.1 * r)));
+                p2_err = max(p2_err, abs(m(r, i2) - (2.0 + 0.1 * r)));
+            }
+            p1_got = m(0, i1);
+            return p2_err;
+        }
+        catch (const exception& e)
+        {
+            msg = e.what();
+            return -1.0;
+        }
+    };
+    double p1_err_good, p1_got_good, p1_err_bad, p1_got_bad;
+    string msg_good, msg_bad;
+    double p2_err_good = read_err(good_csv, p1_err_good, p1_got_good, msg_good);
+    double p2_err_bad = read_err(bad_csv, p1_err_bad, p1_got_bad, msg_bad);
+    CHK((p2_err_good >= 0.0) && (p2_err_good < 1.0e-10) && (p1_err_good < 1.0e-10),
+        "transposed csv without the extra row reads p1 and p2 right" + (msg_good.empty() ? string("") : ": " + msg_good));
+    // right: either an error is raised for the unknown row, or p1 and p2 keep their own values
+    bool raised = p2_err_bad < 0.0;
+    CHK(raised || (p2_err_bad < 1.0e-10), "the extra row leaves p2 alone");
+    CHK(raised || (p1_err_bad < 1.0e-10),
+        "a row 'oldpar' not in the control file should raise an error or be skipped; p1 of the first realization "
+        "should be 1.0, got " + to_string(p1_got_bad) + " (oldpar's value) with no error (Ensemble.cpp:2386)");
+    frec.close();
+    remove(good_csv.c_str());
+    remove(bad_csv.c_str());
+    kt_cleanup(name);
+}
+
+// '#' comment lines are counted when working out a line's place in a section.  the control
+// data lines and the par / tied split in parameter data go by that place, so a comment
+// moves the noptmax line out of its slot (noptmax keeps its default) and pushes the last
+// par line into the tied records
+static void test_ctl_comment_line_position()
+{
+    cout << "[comment lines in the control file do not shift the lines read by position]" << endl;
+    string name = "selftest_kt_ctlcomment";
+    // ctl_comment / par_comment: put a comment just before the noptmax line, or between the
+    // first and second par lines
+    auto write_pst = [&](bool ctl_comment, bool par_comment)
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "3 1 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl;
+        if (ctl_comment)
+            f << "# solver settings" << endl;
+        f << "7 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "p1 none relative 1.0 0.1 10.0 pg 1.0 0.0 1" << endl;
+        if (par_comment)
+            f << "# the rest of the pars" << endl;
+        f << "p2 none relative 2.0 0.1 10.0 pg 1.0 0.0 1" << endl
+          << "p3 none relative 3.0 0.1 10.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "og" << endl
+          << "* observation data" << endl
+          << "o1 1.0 1.0 og" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+    };
+    // load the file: noptmax, the par names read and whether p3 was made a tied par
+    auto load = [&](int& noptmax, vector<string>& pnames, bool& p3_tied, string& msg)
+    {
+        noptmax = -999;
+        pnames.clear();
+        p3_tied = false;
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        try
+        {
+            ofstream frec(name + ".rec");
+            Pest p;
+            kt_load(p, name, frec);
+            noptmax = p.get_control_info().noptmax;
+            pnames = p.get_ctl_ordered_par_names();
+            p3_tied = p.get_base_par_tran_seq().get_tied_ptr()->get_items().count("P3") > 0;
+        }
+        catch (const exception& e)
+        {
+            msg = e.what();
+        }
+        cout.rdbuf(old);
+    };
+    vector<string> want{ "P1", "P2", "P3" };
+    int nopt;
+    vector<string> pnames;
+    bool p3_tied;
+    string msg;
+
+    write_pst(false, false);
+    load(nopt, pnames, p3_tied, msg);
+    CHK(nopt == 7, "no comments: noptmax read as 7, got " + to_string(nopt) + (msg.empty() ? "" : ": " + msg));
+    CHK((pnames == want) && !p3_tied, "no comments: pars p1, p2, p3 read, none tied");
+
+    msg.clear();
+    write_pst(true, false);
+    load(nopt, pnames, p3_tied, msg);
+    CHK(nopt == 7, "a '#' line before the noptmax line in '* control data' should be skipped; noptmax should be 7, got "
+        + to_string(nopt) + (msg.empty() ? "" : " (" + msg + ")") + " (Pest.cpp:600, 811)");
+
+    msg.clear();
+    write_pst(false, true);
+    load(nopt, pnames, p3_tied, msg);
+    string got;
+    for (auto& n : pnames)
+        got += n + " ";
+    CHK(msg.empty() && (pnames == want) && !p3_tied,
+        "a '#' line inside '* parameter data' should be skipped; pars should be P1 P2 P3 with none tied, got '" + got
+        + "'" + (p3_tied ? " with P3 tied" : "") + (msg.empty() ? "" : ", error: " + msg) + " (Pest.cpp:600, 879)");
+    kt_cleanup(name);
+}
+
+
+// mou sbx: the two children for a dec var should sit on either side of the parents'
+// midpoint, one near each parent.  the second child uses the same formula as the first
+// (minus betaq where it should be plus), so both land at or below the midpoint
+static void test_sbx_second_child()
+{
+    cout << "[mou sbx puts both children below the parents' midpoint]" << endl;
+    ofstream flog("selftest_kt_sbx_perf.log");
+    PerformanceLog pfm(flog);
+    FileManager fm;
+    Pest p; p.set_defaults();
+    OutputFileWriter ofw(fm, p);
+    MouProbe mou(p, fm, ofw, &pfm, nullptr);
+
+    // parents 0.4 and 0.6 in [0,1], eta 10, rnd 0.5: betaq is about 1, so the children
+    // should be about 0.4 and 0.6
+    pair<double, double> c = mou.p_sbx_children(0.4, 0.6, 0.0, 1.0, 10.0, 0.5);
+    CHK(abs(c.first - 0.4) < 0.01, "sbx first child is near the lower parent 0.4, got " + to_string(c.first));
+    CHK((c.second >= 0.0) && (c.second <= 1.0), "sbx second child is inside the bounds, got " + to_string(c.second));
+    CHK(c.second > 0.5, "sbx second child should be above the parents' midpoint 0.5 (about 0.6), got "
+        + to_string(c.second) + " (MOEA.cpp:6979)");
+
+    // a smaller rnd spreads the children less, but still one each side of the midpoint
+    pair<double, double> d = mou.p_sbx_children(0.4, 0.6, 0.0, 1.0, 10.0, 0.3);
+    CHK(d.first < 0.5, "sbx first child with rnd 0.3 is below the midpoint, got " + to_string(d.first));
+    CHK(abs((d.first + d.second) - 1.0) < 1.0e-6, "sbx children with rnd 0.3 should be symmetric about the "
+        "midpoint (sum 1.0), got " + to_string(d.first) + " and " + to_string(d.second) + " (MOEA.cpp:6979)");
+    flog.close();
+    remove("selftest_kt_sbx_perf.log");
+}
+
+// mou simplex: the new member should be the reflection of the worst member through the
+// centroid of the rest, centroid + f * (centroid - worst).  the code stores only
+// f * (centroid - worst), leaving out the centroid, so the new member lands near zero and
+// gets clamped to a bound.  driven through the public generation calls, so the private
+// generate_simplex_population() is reached the way a real run reaches it
+static void test_simplex_reflection()
+{
+    cout << "[mou simplex stores a step instead of a reflected point]" << endl;
+    string name = "selftest_kt_simplex";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "1 2 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x none relative 50.0 10.0 100.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "greater_obj" << endl
+          << "* observation data" << endl
+          << "o1 0.0 1.0 greater_obj" << endl
+          << "o2 0.0 1.0 greater_obj" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++mou_generator(simplex)" << endl
+          << "++mou_population_size(4)" << endl
+          << "++mou_dv_population_file(" << name << ".dv_pop.csv)" << endl
+          << "++mou_simplex_reflections(1)" << endl
+          << "++mou_simplex_factors(1.0)" << endl
+          << "++mou_simplex_mutation(false)" << endl;
+        // both objectives are maximized and both just equal x, so the order is strict:
+        // 40 is the worst member and the centroid of the other three is 50
+        ofstream d(name + ".dv_pop.csv");
+        d << "real_name,x" << endl
+          << "m40,40.0" << endl
+          << "m45,45.0" << endl
+          << "m50,50.0" << endl
+          << "m55,55.0" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("X"));
+        obs.update_rec("O2", pars.get_rec("X"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    double got = -1.0;
+    int nnew = -1;
+    bool ok = false;
+    string err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::MOU, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        MOEA mou(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        mou.initialize();
+        where = "generate";
+        mou.advance_generation();
+        GenerationContext ctx(&p, mou.get_rand_gen_ptr());
+        mou.generate_generation(ctx);
+        nnew = ctx.new_dp.shape().first;
+        if (nnew > 0)
+        {
+            ctx.new_dp.transform_ip(ParameterEnsemble::transStatus::CTL);
+            got = ctx.new_dp.get_var_vector("X")[0];
+        }
+        ok = true;
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    CHK(ok, "simplex setup ran through " + where + (err.empty() ? string() : ": " + err));
+    CHK(nnew == 1, "one reflection with one factor gives one new member, got " + to_string(nnew));
+    CHK(abs(got - 60.0) < 1.0e-6, "simplex member should be centroid 50 + 1.0 * (50 - worst 40) = 60, got "
+        + to_string(got) + " (the step 10, clamped to the lower bound) (MOEA.cpp:5834)");
+
+    vector<string> to_remove;
+    for (auto& f : filesystem::directory_iterator("."))
+    {
+        string fn = f.path().filename().string();
+        if (fn.find(name) == 0)
+            to_remove.push_back(fn);
+    }
+    for (auto& fn : to_remove)
+        remove(fn.c_str());
+}
+
+// a small mou problem driven through the public api only (initialize, advance_generation,
+// generate_generation): two dec vars x1 and x2, one adjustable par u1 that is not a dec var
+// (bounds 5 to 15) and one fixed par f1 that has a different value for each member of the dv
+// population file.  the initial population is run in process, one generation of children is
+// made, and the children (and any error from making them) are handed to check
+static void kt_mou_one_generation(const string& name, const string& gen, const vector<string>& opts,
+    std::function<void(ParameterEnsemble&, const string&)> check)
+{
+    int num_members = 8;
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "4 2 2 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "dv relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "pu relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x1 none relative 0.5 0.0 1.0 dv 1.0 0.0 1" << endl
+          << "x2 none relative 0.5 0.0 1.0 dv 1.0 0.0 1" << endl
+          << "u1 none relative 10.0 5.0 15.0 pu 1.0 0.0 1" << endl
+          << "f1 fixed relative 3.0 1.0 20.0 pu 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "l_obj" << endl
+          << "* observation data" << endl
+          << "obj1 0.0 1.0 l_obj" << endl
+          << "obj2 0.0 1.0 l_obj" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++opt_dec_var_groups(dv)" << endl
+          << "++mou_population_size(" << num_members << ")" << endl
+          << "++mou_generator(" << gen << ")" << endl
+          << "++mou_dv_population_file(" << name << ".dv.csv)" << endl;
+        for (auto& o : opts)
+            f << o << endl;
+    }
+    {
+        // every member different in every column, so crossover always has something to do
+        ofstream f(name + ".dv.csv");
+        f << "real_name,x1,x2,u1,f1" << endl;
+        for (int i = 0; i < num_members; i++)
+            f << "m" << i << "," << 0.1 + 0.1 * i << "," << 0.85 - 0.1 * i << "," << 6.0 + i << "," << 2.0 + i << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ1", x1);
+        obs.update_rec("OBJ2", 1.0 - x1 + x2);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::MOU, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        MOEA mou(p, fm, ofw, &pfm, &rm);
+        mou.initialize();
+        // the parents must carry the per-member f1 values and the u1 column, or the
+        // checks below show nothing
+        ParameterEnsemble* dp = mou.get_dp_ptr();
+        vector<string> dvars = dp->get_var_names();
+        bool has_u1 = find(dvars.begin(), dvars.end(), "U1") != dvars.end();
+        double f1_m3 = -1.0;
+        bool parent_f1 = dp->get_fixed_info().get_fixed_value("F1", "M3", f1_m3);
+        mou.advance_generation();
+        GenerationContext ctx(&p, mou.get_rand_gen_ptr());
+        string err;
+        try
+        {
+            mou.generate_generation(ctx);
+        }
+        catch (const exception& e)
+        {
+            err = e.what();
+        }
+        cout.rdbuf(old);
+        CHK(has_u1, name + ": the parent population holds the non dec var column u1");
+        CHK(parent_f1 && (abs(f1_m3 - 5.0) < 1.0e-10),
+            name + ": parent m3 carries its own fixed f1 = 5 from the dv population file, got " + to_string(f1_m3));
+        check(ctx.new_dp, err);
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, name + ": mou setup failed: " + string(e.what()));
+    }
+    cout.rdbuf(old);
+    // everything the test and the library wrote starts with the name
+    error_code ec;
+    vector<std::filesystem::path> to_remove;
+    for (auto& de : std::filesystem::directory_iterator(".", ec))
+        if (de.path().filename().string().rfind(name, 0) == 0)
+            to_remove.push_back(de.path());
+    for (auto& pth : to_remove)
+        std::filesystem::remove(pth, ec);
+}
+
+// mou children lose the per-member fixed par values.  in generate_sbx_population only the
+// second child of each pair gets an entry in the fixed info, and generate_population joins the
+// second and later generators with the base Ensemble::append_other_rows, which does not carry
+// fixed info at all.  queueing the next generation then throws "rname ... not in fixed_info"
+static void test_mou_child_fixed_info()
+{
+    cout << "[mou children keep the fixed par values of their parents]" << endl;
+    // the children with no f1 value, and what asking for their fixed values throws
+    auto missing_f1 = [](ParameterEnsemble& kids, vector<string>& missing, string& thrown)
+    {
+        for (auto& rname : kids.get_real_names())
+        {
+            double v;
+            if (!kids.get_fixed_info().get_fixed_value("F1", rname, v))
+                missing.push_back(rname);
+        }
+        // what the run queue and the shuffle step call for each member
+        for (auto& rname : kids.get_real_names())
+        {
+            try
+            {
+                kids.get_fixed_info().get_real_fixed_values(rname);
+            }
+            catch (const exception& e)
+            {
+                thrown = e.what();
+                break;
+            }
+        }
+    };
+    // sbx alone: one generator, so no append - this is the first child problem by itself
+    kt_mou_one_generation("selftest_kt_mfix_sbx", "sbx", { "++mou_mutation_probability(0.0)" },
+        [&](ParameterEnsemble& kids, const string& err)
+        {
+            CHK(err.empty(), "sbx: children made without an error, got: " + err);
+            CHK(kids.shape().first == 8, "sbx: 8 children made, got " + to_string(kids.shape().first));
+            vector<string> missing;
+            string thrown;
+            missing_f1(kids, missing, thrown);
+            string first = missing.size() > 0 ? missing[0] : string("none");
+            CHK(missing.empty(),
+                "sbx: every child has a fixed f1 value from its parent, got " + to_string(missing.size()) +
+                " of " + to_string(kids.shape().first) + " without one (first: " + first +
+                "), and asking for its values throws: " + thrown + " (MOEA.cpp:6286)");
+        });
+    // pm then de: each generator fills the fixed info for all of its own children, so any
+    // child left without one was lost when the de children were appended
+    kt_mou_one_generation("selftest_kt_mfix_pmde", "pm,de", {},
+        [&](ParameterEnsemble& kids, const string& err)
+        {
+            CHK(err.empty(), "pm,de: children made without an error, got: " + err);
+            int n_pm = 0, n_de = 0, pm_ok = 0, de_ok = 0;
+            for (auto& rname : kids.get_real_names())
+            {
+                double v;
+                bool has = kids.get_fixed_info().get_fixed_value("F1", rname, v);
+                string lname = pest_utils::lower_cp(rname);
+                if (lname.find("pm") != string::npos)
+                {
+                    n_pm++;
+                    if (has) pm_ok++;
+                }
+                else
+                {
+                    n_de++;
+                    if (has) de_ok++;
+                }
+            }
+            CHK((n_pm == 4) && (n_de == 4), "pm,de: 4 pm and 4 de children, got " + to_string(n_pm) + " and " + to_string(n_de));
+            CHK(pm_ok == n_pm, "pm,de: every pm child (the first generator) has a fixed f1 value, got " +
+                to_string(pm_ok) + " of " + to_string(n_pm));
+            CHK(de_ok == n_de,
+                "pm,de: every de child (the second generator) has a fixed f1 value, got " + to_string(de_ok) +
+                " of " + to_string(n_de) + " - the base class append drops them (MOEA.cpp:4404)");
+        });
+}
+
+// pm and sbx take their columns from dp, which also holds adjustable pars that are not dec
+// vars, but build the bounds from the dec vars only.  Parameters operator[] gives 0 for a
+// name it does not hold, so those columns get bounds of 0 and 0: pm divides by zero (nan) and
+// sbx clamps to 0, which enforce_bounds then moves to the lower bound
+static void test_mou_non_dec_var_bounds()
+{
+    cout << "[mou pm and sbx keep non dec var columns finite and off the bounds]" << endl;
+    // pm with every column mutated, so u1 is always touched
+    kt_mou_one_generation("selftest_kt_mbnd_pm", "pm", { "++mou_mutation_probability(1.0)" },
+        [&](ParameterEnsemble& kids, const string& err)
+        {
+            CHK(err.empty(), "pm: children made without an error, got: " + err);
+            kids.transform_ip(ParameterEnsemble::transStatus::CTL);
+            Eigen::MatrixXd u = kids.get_eigen(vector<string>(), vector<string>{ "U1" });
+            Eigen::MatrixXd x = kids.get_eigen(vector<string>(), vector<string>{ "X1", "X2" });
+            bool x_ok = x.allFinite() && (x.minCoeff() >= 0.0) && (x.maxCoeff() <= 1.0);
+            CHK(x_ok, "pm: dec vars x1 and x2 stay finite and inside 0 to 1");
+            int n_bad = 0;
+            for (int i = 0; i < u.rows(); i++)
+                if (!std::isfinite(u(i, 0)))
+                    n_bad++;
+            CHK(n_bad == 0,
+                "pm: the non dec var u1 stays finite in every child, got " + to_string(n_bad) + " of " +
+                to_string(u.rows()) + " not finite (first value " + to_string(u(0, 0)) + ") (MOEA.cpp:6029, 6771)");
+        });
+    // sbx with crossover on every column and no gauss mutation after it.  the parents hold u1
+    // from 6 to 13, so a proper crossover inside 5 to 15 puts no child exactly on 5
+    kt_mou_one_generation("selftest_kt_mbnd_sbx", "sbx",
+        { "++mou_crossover_probability(1.0)", "++mou_mutation_probability(0.0)" },
+        [&](ParameterEnsemble& kids, const string& err)
+        {
+            CHK(err.empty(), "sbx: children made without an error, got: " + err);
+            kids.transform_ip(ParameterEnsemble::transStatus::CTL);
+            Eigen::MatrixXd u = kids.get_eigen(vector<string>(), vector<string>{ "U1" });
+            Eigen::MatrixXd x = kids.get_eigen(vector<string>(), vector<string>{ "X1", "X2" });
+            bool x_ok = x.allFinite() && (x.minCoeff() >= 0.0) && (x.maxCoeff() <= 1.0);
+            CHK(x_ok, "sbx: dec vars x1 and x2 stay finite and inside 0 to 1");
+            int n_on_lb = 0;
+            for (int i = 0; i < u.rows(); i++)
+                if (u(i, 0) == 5.0)
+                    n_on_lb++;
+            CHK(n_on_lb < u.rows(),
+                "sbx: the non dec var u1 is crossed inside its 5 to 15 bounds, got " + to_string(n_on_lb) +
+                " of " + to_string(u.rows()) + " children pinned at the lower bound 5 (crossed with bounds 0 and 0) (MOEA.cpp:6236, 6970)");
+        });
+}
+
+
+// ---- glm problems from the code review ------------------------------------------------
+
+// a jacobian with known values, so the upgrade can be worked out by hand
+struct KtJacProbe : public Jacobian
+{
+    using Jacobian::Jacobian;
+    void set_known(const vector<string>& obs, const vector<string>& pars, const Eigen::MatrixXd& m,
+        const Parameters& base_pars)
+    {
+        base_sim_obs_names = obs;
+        base_numeric_par_names = pars;
+        matrix = m.sparseView();
+        base_numeric_parameters = base_pars;
+    }
+};
+
+// glm_normal_form(prior): the upgrade should solve
+//   (JtQJ + Cp^-1 + lambda I) u = JtQ r - Cp^-1 (p - p0)
+// with r = obs - sim.  the code adds lambda+1 to every entry of the normal matrix (a matrix of
+// ones, not the identity), adds +Cp^-1 (p - p0) instead of taking it away, and scales the
+// singular values by lambda again after the matrix already has it.  two pars, two obs, J and
+// Cp chosen so JtQJ + Cp^-1 is diagonal: diag(4.25, 2)
+static void test_glm_prior_normal_form()
+{
+    cout << "[glm_normal_form(prior) builds the upgrade from the right normal equations]" << endl;
+    string name = "selftest_kt_glmprior";
+    kt_write_pst(name, { "p1 none relative 1.0 -100.0 100.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 -100.0 100.0 pg 1.0 0.0 1" },
+                 {}, { "o1 0.0 1.0 og", "o2 0.0 1.0 og" }, { "og" }, {},
+                 { "++glm_normal_form(prior)", "++jac_scale(false)" });
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    FileManager fm(name);
+    ofstream& frec = fm.open_ofile_ext("rec");
+    fm.open_ofile_ext("svd");
+    Pest p;
+    kt_load(p, name, frec);
+    OutputFileWriter ofw(fm, p);
+    CHK(p.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::PRIOR,
+        "glm_normal_form(prior) is read from the control file");
+
+    vector<string> pnames{ "P1", "P2" };
+    vector<string> onames{ "O1", "O2" };
+    Eigen::MatrixXd jm(2, 2);
+    jm << 2.0, 0.0,
+          0.0, 1.0;
+    // prior variances 4 and 1, so Cp^-1 = diag(0.25, 1)
+    Eigen::VectorXd var(2);
+    var << 4.0, 1.0;
+    Eigen::MatrixXd cpd = var.asDiagonal();
+    Covariance parcov(pnames, cpd.sparseView(), Mat::MatType::DIAGONAL);
+    Eigen::MatrixXd cp_inv = var.cwiseInverse().asDiagonal();
+    Eigen::MatrixXd n_mat = jm.transpose() * jm + cp_inv;
+
+    Parameters p0 = p.get_ctl_parameters();
+    ObjectiveFunc obj_func(&p.get_ctl_observations(), &p.get_ctl_observation_info(), &p.get_prior_info());
+    KtJacProbe jac(fm);
+    std::mt19937 rgen(1);
+    QSqrtMatrix q_sqrt(&p.get_ctl_observation_info(), &p.get_prior_info());
+    DynamicRegularization regul;
+    regul.set_defaults();
+
+    // the upgrade the code gives for base pars, residuals (obs - sim) and lambda
+    auto upgrade = [&](const Parameters& base, const Eigen::VectorXd& r, double lambda)
+    {
+        jac.set_known(onames, pnames, jm, base);
+        SVDSolver svd(p, fm, &obj_func, p.get_base_par_tran_seq(), jac, ofw, &pfm, parcov, &rgen);
+        svd.set_svd_package(PestppOptions::EIGEN);
+        Parameters frozen, upgrade_pars, del_pars, grad_pars;
+        svd.calc_lambda_upgrade_vec_JtQJ(jac, q_sqrt, regul, r, onames, base, frozen, lambda,
+            upgrade_pars, del_pars, grad_pars);
+        Eigen::VectorXd u(2);
+        u << del_pars.get_rec("P1"), del_pars.get_rec("P2");
+        return u;
+    };
+    auto vstr = [](const Eigen::VectorXd& v)
+    {
+        stringstream ss;
+        ss << "(" << v(0) << ", " << v(1) << ")";
+        return ss.str();
+    };
+
+    // 1. at p = p0, lambda 0, r = (1, 1): u = (JtQJ + Cp^-1)^-1 JtQ r = (2/4.25, 1/2).
+    // no damping at all, so nothing should be added to the matrix
+    {
+        Eigen::VectorXd r(2);
+        r << 1.0, 1.0;
+        Eigen::VectorXd right = n_mat.inverse() * (jm.transpose() * r);
+        Eigen::VectorXd u = upgrade(p0, r, 0.0);
+        CHK(u.allFinite(), "prior form upgrade is finite at p = p0");
+        CHK((u - right).cwiseAbs().maxCoeff() < 1.0e-8,
+            "lambda 0 at p = p0: upgrade should be (JtQJ + Cp^-1)^-1 JtQr = " + vstr(right) +
+            ", got " + vstr(u) + " (a matrix of ones is added to the normal matrix) (SVDSolver.cpp:691)");
+    }
+
+    // 2. lambda 1, r = (1, 0), p = p0: the normal matrix is diagonal, so lambda (which only
+    // damps the diagonal) cannot couple the pars.  only p1 has any data pull, so p2 must not
+    // move, and p1 moves 2 / (4.25 + 1)
+    {
+        Eigen::VectorXd r(2);
+        r << 1.0, 0.0;
+        double lambda = 1.0;
+        Eigen::VectorXd u = upgrade(p0, r, lambda);
+        CHK(abs(u(1)) < 1.0e-8,
+            "lambda 1: off-diagonal entries of the normal matrix are not changed by lambda, so p2 "
+            "(no data pull, at its prior mean) should not move, got " + vstr(u) + " (SVDSolver.cpp:691)");
+        double right_u1 = 2.0 / (n_mat(0, 0) + lambda);
+        CHK(abs(u(0) - right_u1) < 1.0e-8,
+            "lambda 1: p1 upgrade should be JtQr / (4.25 + lambda) = " + to_string(right_u1) +
+            " with lambda added once, got " + to_string(u(0)) + " (SVDSolver.cpp:691, 721)");
+    }
+
+    // 3. zero residual, p moved off p0 by (1, -1), lambda 0: only the prior pulls, so the
+    // upgrade is -(JtQJ + Cp^-1)^-1 Cp^-1 (p - p0) and it moves p back toward p0
+    {
+        Parameters moved = p0;
+        moved.update_rec("P1", p0.get_rec("P1") + 1.0);
+        moved.update_rec("P2", p0.get_rec("P2") - 1.0);
+        Eigen::VectorXd dp(2);
+        dp << 1.0, -1.0;
+        Eigen::VectorXd r = Eigen::VectorXd::Zero(2);
+        Eigen::VectorXd right = -1.0 * (n_mat.inverse() * (cp_inv * dp));
+        Eigen::VectorXd u = upgrade(moved, r, 0.0);
+        CHK(u.dot(dp) < 0.0,
+            "zero residual with p - p0 = (1, -1): the upgrade should move p toward p0 "
+            "(u . (p - p0) < 0), got u = " + vstr(u) + " (SVDSolver.cpp:707)");
+        CHK((u - right).cwiseAbs().maxCoeff() < 1.0e-8,
+            "zero residual with p - p0 = (1, -1): upgrade should be -(JtQJ + Cp^-1)^-1 Cp^-1 (p - p0) = " +
+            vstr(right) + ", got " + vstr(u) + " (SVDSolver.cpp:707)");
+    }
+
+    fm.close_file("svd");
+    fm.close_file("rec");
+    flog.close();
+    remove((name + ".svd").c_str());
+    kt_cleanup(name);
+}
+
+// the api's pestpp_set_par_vector goes through GlmAdapter::set_current_parameters to
+// GLM::set_current_parameters, which only sets the pars on cur_run.  the outputs from the old
+// pars stay marked valid, so the next jacobian_prepare() skips the base run and the jacobian
+// is worked out against outputs that belong to other pars.  model: o1 = p1, o2 = p2
+static void test_glm_set_pars_keeps_old_obs()
+{
+    cout << "[glm set_current_parameters marks the old outputs as stale]" << endl;
+    string name = "selftest_kt_glmsetpar";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 2 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "p1 none relative 1.0 -100.0 100.0 pg 1.0 0.0 1" << endl
+          << "p2 none relative 2.0 -100.0 100.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "og" << endl
+          << "* observation data" << endl
+          << "o1 0.0 1.0 og" << endl
+          << "o2 0.0 1.0 og" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+    }
+    // counts the model runs that really happen
+    int n_model_calls = 0;
+    auto model = [&n_model_calls](Parameters& pars, Observations& obs)
+    {
+        n_model_calls++;
+        obs.update_rec("O1", pars.get_rec("P1"));
+        obs.update_rec("O2", pars.get_rec("P2"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        // the rec and the restart file, as pestpp-glm opens them
+        fm.open_default_files(false);
+        ofstream& frec = fm.rec_ofstream();
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::GLM, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        {
+            GLM glm(p, fm, ofw, &pfm, &rm);
+            where = "initialize";
+            glm.initialize();
+            where = "first jacobian";
+            n_model_calls = 0;
+            glm.jacobian_prepare(false);
+            glm.jacobian_run();
+            glm.jacobian_process();
+            int n1 = n_model_calls;
+            vector<string> onames{ "O1", "O2" }, pnames{ "P1", "P2" };
+            Eigen::MatrixXd j1 = glm.get_base_jacobian().get_matrix(onames, pnames).toDense();
+            bool valid1 = glm.get_current_run().obs_valid();
+
+            // what pestpp_set_par_vector does: change the current pars by name
+            where = "set_current_parameters";
+            Parameters moved = glm.get_current_parameters();
+            moved.update_rec("P1", 5.0);
+            moved.update_rec("P2", -3.0);
+            glm.set_current_parameters(moved);
+            bool valid2 = glm.get_current_run().obs_valid();
+
+            // the base run is queued either way, but with the old outputs filled in, so it
+            // is only really run when the outputs are marked stale (Jacobian_1to1.cpp:166)
+            where = "second jacobian";
+            n_model_calls = 0;
+            glm.jacobian_prepare(false);
+            glm.jacobian_run();
+            glm.jacobian_process();
+            int n2 = n_model_calls;
+            Eigen::MatrixXd j2 = glm.get_base_jacobian().get_matrix(onames, pnames).toDense();
+
+            cout.rdbuf(old);
+            CHK(n1 == 3, "first jacobian runs the model for the base plus one per par, 3 runs, got " + to_string(n1));
+            CHK(valid1, "after the first jacobian the current outputs are valid");
+            CHK(abs(j1(0, 0) - 1.0) < 1.0e-6 && abs(j1(1, 1) - 1.0) < 1.0e-6 && abs(j1(0, 1)) < 1.0e-6,
+                "first jacobian of o1 = p1, o2 = p2 is the identity");
+            CHK(!valid2, "after set_current_parameters the old outputs (from p1 = 1, p2 = 2) should be "
+                "marked stale, but obs_valid() is still true (GLM.h:130, ModelRunPP.cpp:118)");
+            CHK(n2 == 3, "after moving the pars the next jacobian should run the model for the base again "
+                "(3 model runs), got " + to_string(n2) + " model runs (SVDSolver.cpp:1285, Jacobian_1to1.cpp:166)");
+            stringstream ss;
+            ss << j2(0, 0) << ", " << j2(1, 1);
+            CHK(abs(j2(0, 0) - 1.0) < 1.0e-6 && abs(j2(1, 1) - 1.0) < 1.0e-6,
+                "after moving the pars the jacobian of o1 = p1, o2 = p2 should still be the identity, got "
+                "diagonal " + ss.str() + " (worked against the old outputs) (GLM.h:130)");
+            cout.rdbuf(cap.rdbuf());
+        }
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "glm set pars test threw during " + where + ": " + e.what());
+    }
+    cout.rdbuf(old);
+    // the glm writes a lot of files under the case name - remove all of them
+    std::error_code ec;
+    vector<string> to_remove;
+    for (auto& entry : std::filesystem::directory_iterator(".", ec))
+    {
+        string fname = entry.path().filename().string();
+        if (fname.rfind(name, 0) == 0)
+            to_remove.push_back(fname);
+    }
+    for (auto& f : to_remove)
+        std::filesystem::remove(f, ec);
+}
+
+
+#include "sequential_lp.h"
+// pestpp-sen's morris code is not in a library the selftest links, so its three source
+// files are compiled in here.  this needs Stats.h to have an include guard, since both
+// Stats.cpp and MorrisMethod.cpp include it
+#include "../gsa/Stats.cpp"
+#include "../gsa/GsaAbstractBase.cpp"
+#include "../gsa/MorrisMethod.cpp"
+
+// remove every file in the current folder whose name starts with prefix
+static void kt_remove_prefix(const string& prefix)
+{
+    vector<string> found;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator(".", ec))
+    {
+        string fn = e.path().filename().string();
+        if (fn.compare(0, prefix.size(), prefix) == 0)
+            found.push_back(fn);
+    }
+    for (auto& fn : found)
+        remove(fn.c_str());
+}
+
+// opt with ++opt_ext_var_groups: the response matrix is built with the external dec vars
+// left out, but its columns are then used as if they were in dv_names order, which keeps
+// them.  o1 = 2 q1 must stay <= 10 and o2 = q2 must stay <= 3, so maximizing
+// cost + q1 + q2 should give q1 = 5 and q2 = 3.  with cost before q1 and q2 in the control
+// file, o1's sensitivity sits under cost and o2's under q1, and q2 is not held at all
+static void test_opt_ext_var_column_order()
+{
+    cout << "[opt: external dec vars before regular ones shift the response matrix columns]" << endl;
+    // one lp iteration, returns the best dec var values (empty if it threw)
+    auto run_one = [](const string& name, bool cost_first, string& err) -> map<string, double>
+    {
+        map<string, double> res;
+        {
+            ofstream f(name + ".pst");
+            f << "pcf" << endl
+              << "* control data" << endl
+              << "restart estimation" << endl
+              << "3 2 2 0 1" << endl
+              << "1 1 single point 1 0 0" << endl
+              << "5.0 2.0 0.3 0.03 10" << endl
+              << "5.0 5.0 0.001" << endl
+              << "0.1" << endl
+              << "1 0.01 3 3 0.01 3" << endl
+              << "0 0 0" << endl
+              << "* parameter groups" << endl
+              << "ext absolute 0.1 0.0 switch 2.0 parabolic" << endl
+              << "dv absolute 0.1 0.0 switch 2.0 parabolic" << endl
+              << "* parameter data" << endl;
+            string cost = "cost none relative 0.5 0.0 1.0 ext 1.0 0.0 1";
+            if (cost_first)
+                f << cost << endl;
+            f << "q1 none relative 1.0 0.0 100.0 dv 1.0 0.0 1" << endl
+              << "q2 none relative 1.0 0.0 100.0 dv 1.0 0.0 1" << endl;
+            if (!cost_first)
+                f << cost << endl;
+            f << "* observation groups" << endl
+              << "l_c" << endl
+              << "* observation data" << endl
+              << "o1 10.0 1.0 l_c" << endl
+              << "o2 3.0 1.0 l_c" << endl
+              << "* model command line" << endl
+              << "echo" << endl
+              << "* model input/output" << endl
+              << "x.tpl x.dat" << endl
+              << "y.ins y.dat" << endl
+              << "++opt_dec_var_groups(dv)" << endl
+              << "++opt_ext_var_groups(ext)" << endl
+              << "++opt_direction(max)" << endl;
+        }
+        auto model = [](Parameters& pars, Observations& obs)
+        {
+            obs.update_rec("O1", 2.0 * pars.get_rec("Q1"));
+            obs.update_rec("O2", pars.get_rec("Q2"));
+        };
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        try
+        {
+            ofstream flog(name + "_perf.log");
+            PerformanceLog pfm(flog);
+            FileManager fm(name);
+            ofstream& frec = fm.open_ofile_ext("rec");
+            // the jacobian writes restart info to the .rst file, which pestpp-opt opens
+            fm.open_ofile_ext("rst");
+            Pest p;
+            {
+                ifstream fin(name + ".pst");
+                p.process_ctl_file(fin, name + ".pst", frec);
+            }
+            p.check_inputs(frec);
+            OutputFileWriter ofw(fm, p);
+            InProcessRunManager rm(name + ".rns", model);
+            rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+            Covariance parcov;
+            // the constructor runs initialize_and_check() itself.  the destructor frees the
+            // dec var bound arrays, which are only made in the first lp solve, so if the
+            // iteration throws before that the object is left alone rather than deleted
+            sequentialLP* slp = new sequentialLP(p, &rm, parcov, &fm, ofw, pfm);
+            slp->solve_iteration();
+            for (auto& n : { string("COST"), string("Q1"), string("Q2") })
+                res[n] = slp->get_best_pars().get_rec(n);
+            delete slp;
+        }
+        catch (const exception& e)
+        {
+            err = e.what();
+            res.clear();
+        }
+        cout.rdbuf(old);
+        kt_remove_prefix(name);
+        return res;
+    };
+
+    // normal case: the external dec var comes last, so the columns line up
+    string err;
+    map<string, double> last = run_one("selftest_kt_optext_last", false, err);
+    CHK(last.size() == 3, "opt run with cost last should finish: " + err);
+    if (last.size() == 3)
+        CHK((abs(last["Q1"] - 5.0) < 1.0e-6) && (abs(last["Q2"] - 3.0) < 1.0e-6) && (abs(last["COST"] - 1.0) < 1.0e-6),
+            "cost last: q1 = 5, q2 = 3, cost = 1, got q1 = " + to_string(last["Q1"]) + ", q2 = " +
+            to_string(last["Q2"]) + ", cost = " + to_string(last["COST"]));
+
+    // the problem: cost first
+    err.clear();
+    map<string, double> first = run_one("selftest_kt_optext_first", true, err);
+    CHK(first.size() == 3, "opt run with cost first should finish: " + err);
+    if (first.size() == 3)
+        CHK((abs(first["Q1"] - 5.0) < 1.0e-6) && (abs(first["Q2"] - 3.0) < 1.0e-6),
+            "external dec var cost listed before q1 and q2: the lp should give q1 = 5 and q2 = 3 "
+            "(o1 = 2 q1 <= 10, o2 = q2 <= 3), got q1 = " + to_string(first["Q1"]) + ", q2 = " +
+            to_string(first["Q2"]) + " (sequential_lp.cpp:742)");
+}
+
+// morris elementary effects are (phi1 - phi0) / delta with no sign for the direction of the
+// step, so a step down gets the wrong sign.  the model gives phi = 3 p1 + p2 (each obs is
+// the square root of its part, with obsval 0 and weight 1), so every elementary effect for
+// p1 is 3 * (10 - 0) = 30 and for p2 is 10: sen_mean should equal sen_mean_abs and
+// sen_std_dev should be 0
+static void test_morris_step_direction()
+{
+    cout << "[morris: elementary effects keep their sign when a trajectory steps down]" << endl;
+    string name = "selftest_kt_morris";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 2 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "0 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg absolute 0.1 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "p1 none relative 5.0 0.0 10.0 pg 1.0 0.0 1" << endl
+          << "p2 none relative 5.0 0.0 10.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "og" << endl
+          << "* observation data" << endl
+          << "o1 0.0 1.0 og" << endl
+          << "o2 0.0 1.0 og" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", sqrt(max(0.0, 3.0 * pars.get_rec("P1"))));
+        obs.update_rec("O2", sqrt(max(0.0, pars.get_rec("P2"))));
+    };
+    // parameter_name -> n_samples, sen_mean, sen_mean_abs, sen_std_dev from the .msn file
+    map<string, vector<double>> msn;
+    string err;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        ParamTransformSeq pts(p.get_base_par_tran_seq());
+        ObjectiveFunc obj_func(&(p.get_ctl_observations()), &(p.get_ctl_observation_info()), &(p.get_prior_info()));
+        ModelRun model_run(&obj_func, p.get_ctl_observations());
+        // p = 4 levels and the usual delta p / (2 (p - 1)), 20 trajectories
+        MorrisMethod m(p, fm, &obj_func, pts, 4, 20, 4.0 / 6.0, false, false,
+            GsaAbstractBase::PARAM_DIST::uniform, 1);
+        m.set_seed(p.get_pestpp_options().get_random_seed());
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(pts.ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        rm.reinitialize();
+        m.assemble_runs(rm);
+        rm.run();
+        m.calc_sen(rm, model_run);
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    {
+        ifstream fin(name + ".msn");
+        string line;
+        getline(fin, line);
+        while (getline(fin, line))
+        {
+            vector<string> tok;
+            pest_utils::tokenize(line, tok, ",");
+            if (tok.size() != 5)
+                continue;
+            vector<double> v;
+            for (int i = 1; i < 5; i++)
+                v.push_back(stod(tok[i]));
+            msn[tok[0]] = v;
+        }
+    }
+    kt_remove_prefix(name);
+    CHK(err.empty(), "morris run should finish: " + err);
+    CHK((msn.find("p1") != msn.end()) && (msn.find("p2") != msn.end()), "the .msn file has rows for p1 and p2");
+    if ((msn.find("p1") == msn.end()) || (msn.find("p2") == msn.end()))
+        return;
+    vector<double> s1 = msn["p1"], s2 = msn["p2"];
+    // mu* (sen_mean_abs) is right as it is: the size of every effect is 30 for p1 and 10 for p2
+    CHK((s1[0] == 20) && (abs(s1[2] - 30.0) < 1.0e-6) && (abs(s2[2] - 10.0) < 1.0e-6),
+        "20 effects each, sen_mean_abs is 30 for p1 and 10 for p2, got n = " + to_string(s1[0]) +
+        ", " + to_string(s1[2]) + " and " + to_string(s2[2]));
+    CHK((abs(s1[1] - 30.0) < 1.0e-6) && (abs(s2[1] - 10.0) < 1.0e-6) && (s1[3] < 1.0e-6) && (s2[3] < 1.0e-6),
+        "phi = 3 p1 + p2 is linear and rises with both: sen_mean should be 30 and 10 with sen_std_dev 0, got "
+        "p1 sen_mean = " + to_string(s1[1]) + " sen_std_dev = " + to_string(s1[3]) + ", p2 sen_mean = " +
+        to_string(s2[1]) + " sen_std_dev = " + to_string(s2[3]) + " (MorrisMethod.cpp:505, 521)");
+}
+
+
+// removes every file in the current directory whose name starts with prefix
+static void kt_cleanup_prefix(const string& prefix)
+{
+    std::error_code ec;
+    vector<std::filesystem::path> hits;
+    for (auto& ent : std::filesystem::directory_iterator(".", ec))
+    {
+        string fn = ent.path().filename().string();
+        if (fn.compare(0, prefix.size(), prefix) == 0)
+            hits.push_back(ent.path());
+    }
+    for (auto& h : hits)
+        std::filesystem::remove_all(h, ec);
+}
+
+// pestpp-da with a da_weight_cycle_table redraws the noise every cycle.  each cycle makes
+// a new DataAssimilator seeded with the same random_seed and the draw copies that generator,
+// so every cycle gets the same standard normal draws.  (noise - obs value) * weight, the
+// z-score of each draw, should differ between cycles but comes out identical: a fixed bias
+// per realization instead of independent noise.  this drives the real cycle sequence
+// (DaCycleDriver begin_cycle/end_cycle) with an in-process model, no assimilation step
+static void test_da_weight_table_noise()
+{
+    cout << "[pestpp-da weight cycle table redraws the same noise every cycle]" << endl;
+    string name = "selftest_kt_danoise";
+    {
+        ofstream f(name + "_obs_tbl.csv");
+        f << "obsnme,0,1" << endl << "h1,1.0,5.0" << endl << "h2,2.0,7.0" << endl;
+    }
+    {
+        ofstream f(name + "_wt_tbl.csv");
+        f << "obsnme,0,1" << endl << "h1,1.0,4.0" << endl << "h2,2.0,0.5" << endl;
+    }
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" }, {},
+        { "h1 1.0 1.0 og", "h2 2.0 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(10)", "++da_observation_cycle_table(" + name + "_obs_tbl.csv)",
+          "++da_weight_cycle_table(" + name + "_wt_tbl.csv)",
+          // noise on - without an explicit noise option it gets reset to ies_no_noise
+          "++ies_no_noise(false)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1");
+        obs.update_rec("H1", p1);
+        obs.update_rec("H2", 2.0 * p1);
+    };
+    vector<Eigen::MatrixXd> z;
+    vector<int> cycles;
+    vector<map<string, double>> cyc_obs, cyc_wt;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // kt_write_pst writes noptmax 0, which makes da run only the base realization
+        p.get_control_info_4_mod().noptmax = 1;
+        p.assign_da_cycles(frec);
+        p.check_inputs(frec);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::DA, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        DaCycleDriver drv(p, fm, &pfm, &rm);
+        where = "initialize";
+        drv.initialize();
+        where = "begin_cycle";
+        while (drv.begin_cycle())
+        {
+            Pest* c = drv.get_child_scenario();
+            ObservationEnsemble n = drv.get_da()->get_noise_oe();
+            vector<string> onames = n.get_var_names();
+            Eigen::MatrixXd m = *n.get_eigen_ptr();
+            map<string, double> ov, wv;
+            for (int j = 0; j < (int)onames.size(); j++)
+            {
+                double o = c->get_ctl_observations().get_rec(onames[j]);
+                double w = c->get_observation_info_ptr()->get_weight(onames[j]);
+                ov[onames[j]] = o;
+                wv[onames[j]] = w;
+                m.col(j) = (m.col(j).array() - o) * w;
+            }
+            z.push_back(m);
+            cycles.push_back(drv.get_current_cycle());
+            cyc_obs.push_back(ov);
+            cyc_wt.push_back(wv);
+            where = "end_cycle";
+            drv.end_cycle();
+            where = "begin_cycle";
+        }
+        drv.finalize();
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "da noise: threw during " + where + ": " + e.what());
+        kt_cleanup_prefix(name);
+        return;
+    }
+    cout.rdbuf(old);
+    kt_cleanup_prefix(name);
+
+    CHK(z.size() == 2, "two cycles run (" + to_string(z.size()) + ")");
+    if (z.size() != 2)
+        return;
+    CHK(z[0].rows() == 10 && z[0].cols() == 2 && z[1].rows() == 10 && z[1].cols() == 2,
+        "each cycle has 10 noise realizations of h1 and h2 (" + to_string(z[0].rows()) + "x" + to_string(z[0].cols()) + ", " + to_string(z[1].rows()) + "x" + to_string(z[1].cols()) + ")");
+    CHK(cyc_obs[0]["H1"] == 1.0 && cyc_obs[1]["H1"] == 5.0 && cyc_wt[0]["H1"] == 1.0 && cyc_wt[1]["H1"] == 4.0,
+        "the cycle tables set h1's value and weight per cycle");
+    // the draws are standard normal, so they should spread out
+    double sd0 = sqrt((z[0].array() - z[0].mean()).square().sum() / (z[0].size() - 1));
+    CHK(sd0 > 0.3, "cycle 0 noise z-scores have spread (sd " + to_string(sd0) + ")");
+    double d = (z[0] - z[1]).cwiseAbs().maxCoeff();
+    stringstream ss;
+    ss << "noise redrawn for cycle " << cycles[1] << " should be independent of cycle " << cycles[0]
+       << ", but (noise - obs) * weight is the same for every realization and obs: max difference "
+       << d << ", realization 0 h1 z-score " << z[0](0, 0) << " in cycle " << cycles[0] << " and "
+       << z[1](0, 0) << " in cycle " << cycles[1] << " (DaCycleDriver.cpp:312)";
+    CHK(d > 1.0e-6, ss.str());
+}
+
+// ies solve probe: builds the EnsembleSolver the way generate_upgrades does, but with a
+// weight ensemble passed in, so the same solve can be run with the weights the run holds
+// and with the same weights lined up by name
+struct IesSolveProbe : public IterEnsembleSmoother
+{
+    using IterEnsembleSmoother::IterEnsembleSmoother;
+    ObservationEnsemble& wts() { return weights; }
+    ObservationEnsemble& sim() { return oe; }
+    ParameterEnsemble& pars() { return pe; }
+    const vector<string>& act_obs() const { return act_obs_names; }
+    std::mt19937* gen() { return &rand_gen; }
+    Eigen::MatrixXd upgrade_with(ObservationEnsemble& w, double cur_lam, double mm_alpha)
+    {
+        ParameterEnsemble pe_upgrade(pe.get_pest_scenario_ptr(), &rand_gen,
+            pe.get_eigen(vector<string>(), act_par_names, false), pe.get_real_names(), act_par_names);
+        pe_upgrade.set_zeros();
+        pe_upgrade.set_trans_status(pe.get_trans_status());
+        ObservationEnsemble oe_upgrade(oe.get_pest_scenario_ptr(), &rand_gen,
+            oe.get_eigen(vector<string>(), act_obs_names, false), oe.get_real_names(), act_obs_names);
+        Eigen::MatrixXd Am;
+        if (!pest_scenario.get_pestpp_options().get_ies_use_approx())
+            Am = get_Am(pe.get_real_names(), pe.get_var_names());
+        unordered_map<string, pair<vector<string>, vector<string>>> loc_map;
+        loc_map["all"] = make_pair(act_obs_names, act_par_names);
+        EnsembleSolver es(performance_log, file_manager, pest_scenario, pe, oe_upgrade, oe_base, w,
+            localizer, parcov, Am, ph, use_localizer, iter, act_par_names, act_obs_names, get_reg_factor());
+        if (mm_alpha > 0.0)
+        {
+            es.update_multimodal_components(mm_alpha);
+            es.solve_multimodal(1, cur_lam, true, pe_upgrade, loc_map, mm_alpha);
+        }
+        else
+            es.solve(1, cur_lam, true, pe_upgrade, loc_map);
+        return *pe_upgrade.get_eigen_ptr();
+    }
+};
+
+// ies_center_on with ies_drop_conflicts: the solve reads each obs's weight from the weight
+// ensemble by the obs's position in the solve's (shortened) obs list, but the weight
+// ensemble still has every obs column.  o1 is in conflict and dropped, so o2 reads o1's
+// zeroed weight, o3 reads o2's and o4 reads o3's.  the upgrade should be the same as with
+// the weight ensemble cut to the obs in the solve (same names, same values)
+static void test_center_on_dropped_weights()
+{
+    cout << "[ies_center_on reads weights by position after ies_drop_conflicts]" << endl;
+    string name = "selftest_kt_ctrdrop";
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 100.0 1.0 og", "o2 0.5 2.0 og", "o3 1.0 3.0 og", "o4 0.25 4.0 og" }, { "og" }, {},
+        { "++ies_num_reals(20)", "++ies_drop_conflicts(true)", "++ies_center_on(base)",
+          "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+        obs.update_rec("O4", p1 * p2);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // kt_write_pst writes noptmax 0, which makes ies run the base and stop in initialize()
+        p.get_control_info_4_mod().noptmax = 1;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        IesSolveProbe ies(p, fm, ofw, &pfm, &rm);
+        ies.initialize();
+
+        vector<string> act = ies.act_obs();
+        vector<string> wnames = ies.wts().get_var_names();
+        string center_on = p.get_pestpp_options().get_ies_center_on();
+        vector<string> rn = ies.pars().get_real_names();
+        bool has_center = find(rn.begin(), rn.end(), center_on) != rn.end();
+
+        // the same weights, cut to the obs in the solve, by name
+        ObservationEnsemble by_name(&p, ies.gen(), ies.wts().get_eigen(vector<string>(), act),
+            ies.wts().get_real_names(), act);
+        // what position lookup reads instead: column k of the full weight ensemble
+        Eigen::MatrixXd shifted_m = ies.wts().get_eigen_ptr()->leftCols(act.size());
+        ObservationEnsemble shifted(&p, ies.gen(), shifted_m, ies.wts().get_real_names(), act);
+
+        where = "solve with the run's weights";
+        Eigen::MatrixXd u_run = ies.upgrade_with(ies.wts(), 1.0, 0.0);
+        where = "solve with the weights by name";
+        Eigen::MatrixXd u_name = ies.upgrade_with(by_name, 1.0, 0.0);
+        where = "solve with the shifted weights";
+        Eigen::MatrixXd u_shift = ies.upgrade_with(shifted, 1.0, 0.0);
+        cout.rdbuf(old);
+
+        CHK(has_center, "ies_center_on names a realization in the par ensemble ('" + center_on + "')");
+        CHK(find(act.begin(), act.end(), "O1") == act.end() && act.size() == 3,
+            "o1 is in conflict and dropped from the obs in the solve (" + to_string(act.size()) + " left)");
+        CHK(u_name.allFinite() && u_name.cwiseAbs().maxCoeff() > 0.0, "the by-name upgrade is finite and not zero");
+        double d = (u_run - u_name).cwiseAbs().maxCoeff();
+        double ds = (u_run - u_shift).cwiseAbs().maxCoeff();
+        stringstream ss;
+        ss << "center_on solve after a dropped conflict should use each obs's own weight (upgrade the same as "
+           << "with the weights cut to the solve's obs by name), got a max upgrade difference of " << d
+           << " (" << (d / max(1.0e-300, u_name.cwiseAbs().maxCoeff())) << " relative); it matches the "
+           << "weights shifted one column (o2 gets o1's 0) to " << ds << "; the weight ensemble has "
+           << wnames.size() << " columns, the solve " << act.size() << " (EnsembleMethodUtils.cpp:1134)";
+        CHK(d < 1.0e-10 * max(1.0, u_name.cwiseAbs().maxCoeff()), ss.str());
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "center_on drop: threw during " + where + ": " + e.what());
+    }
+    kt_cleanup_prefix(name);
+}
+
+// the multimodal solve pairs weight ensemble rows with realizations by position.  a weights
+// csv with its rows in a different order from the par/obs ensembles is kept in the file's
+// order, so each realization's local solve uses another realization's weights.  the upgrade
+// should not depend on the row order of the weights file
+static void test_multimodal_weight_rows()
+{
+    cout << "[multimodal solve pairs weight ensemble rows by position]" << endl;
+    string name = "selftest_kt_mmwrows";
+    int nreal = 12;
+    vector<string> onames = { "O1", "O2", "O3", "O4" };
+    {
+        // par and obs (noise) ensembles in realization order 0, 1, 2, ...
+        std::mt19937 g(11);
+        std::uniform_real_distribution<double> ud(0.05, 0.95);
+        std::normal_distribution<double> nd(0.0, 0.1);
+        vector<double> ovals = { 0.3, 0.6, 0.9, 0.2 };
+        ofstream fp(name + "_pe.csv"), fo(name + "_oe.csv");
+        fp << "real_name,p1,p2" << endl;
+        fo << "real_name";
+        for (auto& o : onames) fo << "," << o;
+        fo << endl;
+        for (int k = 0; k < nreal; k++)
+        {
+            fp << k << "," << ud(g) << "," << ud(g) << endl;
+            fo << k;
+            for (auto v : ovals) fo << "," << v + nd(g);
+            fo << endl;
+        }
+    }
+    {
+        // weights rows in reverse realization order, values that differ by realization and obs
+        ofstream f(name + "_wts.csv");
+        f << "real_name";
+        for (auto& o : onames) f << "," << o;
+        f << endl;
+        for (int k = nreal - 1; k >= 0; k--)
+        {
+            f << k;
+            for (int j = 0; j < (int)onames.size(); j++) f << "," << (1.0 + ((k + 2 * j) % 5));
+            f << endl;
+        }
+    }
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 1.0 og", "o2 0.6 1.0 og", "o3 0.9 1.0 og", "o4 0.2 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(" + to_string(nreal) + ")", "++ies_include_base(false)",
+          "++ies_par_en(" + name + "_pe.csv)", "++ies_obs_en(" + name + "_oe.csv)",
+          "++ies_weights_en(" + name + "_wts.csv)", "++ies_multimodal_alpha(1.0)",
+          "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+        obs.update_rec("O4", p1 * p2);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // kt_write_pst writes noptmax 0, which makes ies run the base and stop in initialize()
+        p.get_control_info_4_mod().noptmax = 1;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        IesSolveProbe ies(p, fm, ofw, &pfm, &rm);
+        ies.initialize();
+
+        vector<string> prn = ies.pars().get_real_names();
+        vector<string> orn = ies.sim().get_real_names();
+        vector<string> wrn = ies.wts().get_real_names();
+        vector<string> act = ies.act_obs();
+        // the same weights with the rows put in the par ensemble's order, by name
+        ObservationEnsemble by_name(&p, ies.gen(), ies.wts().get_eigen(prn, act), prn, act);
+
+        double mm_alpha = p.get_pestpp_options().get_ies_multimodal_alpha();
+        where = "solve with the run's weights";
+        Eigen::MatrixXd u_run = ies.upgrade_with(ies.wts(), 1.0, mm_alpha);
+        where = "solve with the weights by name";
+        Eigen::MatrixXd u_name = ies.upgrade_with(by_name, 1.0, mm_alpha);
+        cout.rdbuf(old);
+
+        CHK(prn == orn, "par and obs ensembles have the same realization order");
+        CHK((int)prn.size() == nreal && (int)wrn.size() == nreal, "every realization has a weight row");
+        CHK(mm_alpha == 1.0, "ies_multimodal_alpha is 1.0");
+        CHK(u_name.allFinite() && u_name.cwiseAbs().maxCoeff() > 0.0, "the by-name upgrade is finite and not zero");
+        double d = (u_run - u_name).cwiseAbs().maxCoeff();
+        stringstream ss;
+        ss << "multimodal solve should use each realization's own weight row (upgrade the same with the weights "
+           << "file rows in any order), weights rows start " << wrn.front() << "," << wrn[1] << " but par rows start "
+           << prn.front() << "," << prn[1] << "; max upgrade difference " << d << " ("
+           << (d / max(1.0e-300, u_name.cwiseAbs().maxCoeff())) << " relative) (EnsembleMethodUtils.cpp:360)";
+        CHK(d < 1.0e-10 * max(1.0, u_name.cwiseAbs().maxCoeff()), ss.str());
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "multimodal weight rows: threw during " + where + ": " + e.what());
+    }
+    kt_cleanup_prefix(name);
 }
 
 
@@ -7465,16 +9288,36 @@ int main()
     run_test(test_maha_pdc_noise_needed, "test_maha_pdc_noise_needed");
     run_test(test_maha_pdc_ies, "test_maha_pdc_ies");
     run_test(test_maha_pdc_profile_temp, "test_maha_pdc_profile_temp");
-    run_test(test_known_shared_fixed_transform, "test_known_shared_fixed_transform");
-    run_test(test_known_pi_constraint_log_dec_var, "test_known_pi_constraint_log_dec_var");
-    run_test(test_known_tied_effective_bounds, "test_known_tied_effective_bounds");
-    run_test(test_known_chglim_fixed_zero, "test_known_chglim_fixed_zero");
-    run_test(test_known_bound_tolerance_units, "test_known_bound_tolerance_units");
-    run_test(test_known_base_fixed_model_space, "test_known_base_fixed_model_space");
-    run_test(test_known_replace_fixed_wipes_others, "test_known_replace_fixed_wipes_others");
-    run_test(test_known_scale_zero_accepted, "test_known_scale_zero_accepted");
-    if (g_known > 0)
-        cout << "\npestpp-selftest: " << g_known << " known problem(s) still there (listed as [KNOWN] above)" << endl;
+    run_test(test_shared_fixed_transform, "test_shared_fixed_transform");
+    run_test(test_pi_constraint_log_dec_var, "test_pi_constraint_log_dec_var");
+    run_test(test_tied_effective_bounds, "test_tied_effective_bounds");
+    run_test(test_chglim_fixed_zero, "test_chglim_fixed_zero");
+    run_test(test_bound_tolerance_units, "test_bound_tolerance_units");
+    run_test(test_base_fixed_model_space, "test_base_fixed_model_space");
+    run_test(test_replace_fixed_wipes_others, "test_replace_fixed_wipes_others");
+    run_test(test_scale_zero_accepted, "test_scale_zero_accepted");
+    run_test(test_unc_std_multiplier, "test_unc_std_multiplier");
+    run_test(test_empirical_prior_variance, "test_empirical_prior_variance");
+    run_test(test_stack_gt_offset_sign, "test_stack_gt_offset_sign");
+#ifndef _WIN32
+    run_test(test_serial_stopped_run, "test_serial_stopped_run");
+#endif
+    run_test(test_panther_stop_batch_cleared, "test_panther_stop_batch_cleared");
+    run_test(test_secondary_marker_after_line_advance, "test_secondary_marker_after_line_advance");
+    run_test(test_csv_dup_real_names, "test_csv_dup_real_names");
+    run_test(test_csv_by_vars_unknown_row, "test_csv_by_vars_unknown_row");
+    run_test(test_ctl_comment_line_position, "test_ctl_comment_line_position");
+    run_test(test_sbx_second_child, "test_sbx_second_child");
+    run_test(test_simplex_reflection, "test_simplex_reflection");
+    run_test(test_mou_child_fixed_info, "test_mou_child_fixed_info");
+    run_test(test_mou_non_dec_var_bounds, "test_mou_non_dec_var_bounds");
+    run_test(test_glm_prior_normal_form, "test_glm_prior_normal_form");
+    run_test(test_glm_set_pars_keeps_old_obs, "test_glm_set_pars_keeps_old_obs");
+    run_test(test_opt_ext_var_column_order, "test_opt_ext_var_column_order");
+    run_test(test_morris_step_direction, "test_morris_step_direction");
+    run_test(test_da_weight_table_noise, "test_da_weight_table_noise");
+    run_test(test_center_on_dropped_weights, "test_center_on_dropped_weights");
+    run_test(test_multimodal_weight_rows, "test_multimodal_weight_rows");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;

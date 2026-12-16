@@ -736,10 +736,17 @@ CoinPackedMatrix sequentialLP::jacobian_to_coinpackedmatrix()
     set<string> se_names(ext_dv_names.begin(),ext_dv_names.end());
     set<string>::iterator send = se_names.end();
     vector<string> use_names;
-    for (auto &name : dv_names)
-        if (se_names.find(name) == send)
-            use_names.push_back(name);
-	Eigen::SparseMatrix<double> eig_ord_jco = jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false,dv_names.size());
+    //the lp column of each column in the response matrix.  the lp columns are dv_names order,
+    //external dec vars included, but the jacobian only has the others, so a column's place in
+    //use_names is not its place in the lp when an external var comes before it
+    vector<int> lp_col;
+    for (int i = 0; i < dv_names.size(); i++)
+        if (se_names.find(dv_names[i]) == send)
+        {
+            use_names.push_back(dv_names[i]);
+            lp_col.push_back(i);
+        }
+	Eigen::SparseMatrix<double> eig_ord_jco = jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false);
 
 	file_mgr_ptr->rec_ofstream() << "number of nonzero elements in response matrix: " << eig_ord_jco.nonZeros() << " of " << eig_ord_jco.size() << endl;
 	cout << "number of nonzero elements in response matrix: " << eig_ord_jco.nonZeros() << " of " << eig_ord_jco.size() << endl;
@@ -765,7 +772,7 @@ CoinPackedMatrix sequentialLP::jacobian_to_coinpackedmatrix()
 		for (Eigen::SparseMatrix<double>::InnerIterator it(eig_ord_jco, i); it; ++it)
 		{
 			row_idx[elem_count] = it.row();
-			col_idx[elem_count] = it.col();
+			col_idx[elem_count] = lp_col[it.col()];
 			elems[elem_count] = it.value();
 			elems_par++;
 			elem_count++;

@@ -309,7 +309,11 @@ bool DaCycleDriver::begin_cycle()
 	da.reset(new DataAssimilator(childPest, file_manager, output_file_writer, performance_log,
 		run_mgr_ptr));
 	da->initialize_dynamic_states();
-	std::mt19937 rand_gen = da->get_rand_gen();
+	//each cycle gets its own random stream.  a copy of the da generator is seeded the same
+	//way every cycle, so noise redrawn for a da_weight_cycle_table was the same draws each
+	//cycle: a fixed bias per realization instead of independent noise
+	std::mt19937 rand_gen(derived_random_seed(childPest.get_pestpp_options().get_random_seed(),
+		"da_cycle_" + to_string(icycle)));
 
 	vector<string> act_par_names = childPest.get_ctl_ordered_adj_par_names();
 	performance_log->log_event("instantiating cycle parameter ensemble instance");

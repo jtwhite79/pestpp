@@ -599,6 +599,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			strip_ip(line);
 			if (line[0] == '#')
 			{
+				//not counted, like a blank line: sections that read by line position
+				//(control data, the par / tied split) would otherwise be shifted
+				lnum--;
 				continue;
 			}
 			line_upper = upper_cp(line);

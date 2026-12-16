@@ -127,6 +127,10 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
     run_thread.join();
     if (run_exception)
         rethrow_exception(run_exception);
+    // stopped (pest.stp or an observer's STOP_BATCH) before the model finished: the outputs
+    // were never read, so this is a failed run, not a good one full of no-data values
+    if (!f_finished.get())
+        throw runtime_error("model run stopped before it finished");
 }
 
 /**
@@ -141,6 +145,8 @@ void RunManagerSerial::run()
 	const vector<string> &obs_name_vec = file_stor.get_obs_name_vec();
 
 	stringstream message;
+	// a STOP_BATCH from the observer ends the batch it was given in, not every batch after it
+	progress_stop_requested = false;
 	int nruns = get_outstanding_run_ids().size();
 	message.str("");
 	message << endl << endl << endl << "    ---  starting serial run manager for " << nruns << " runs ---    " << endl << endl << endl;

@@ -501,8 +501,10 @@ void  MorrisMethod::calc_sen(RunManagerAbstract &run_manager, ModelRun model_run
 
             double p0 = pars0[par_name_1];
 			double p1 = pars1[par_name_1];
-			// compute standard Morris Sensitivity on the global objective function
-			double sen = (phi1 - phi0) / delta;
+			// compute standard Morris Sensitivity on the global objective function.  delta is
+			// always positive, so the direction of the step (up or down) gives the sign
+			double step_sign = (p1 >= p0) ? 1.0 : -1.0;
+			double sen = step_sign * (phi1 - phi0) / delta;
 			fout_raw << pest_utils::lower_cp(par_name_1) << "," << phi1 << "," << phi0 << "," << p1 << "," << p0 << "," << sen << endl;
 
 			const auto &it_senmap = sen_map.find(par_name_1);
@@ -518,7 +520,7 @@ void  MorrisMethod::calc_sen(RunManagerAbstract &run_manager, ModelRun model_run
             {
                 phi0 = gphi.second;
                 phi1 = pg1.at(gphi.first);
-                sen = (phi1 - phi0) / delta;
+                sen = step_sign * (phi1 - phi0) / delta;
                 fout_grp << pest_utils::lower_cp(par_name_1) << "," << gphi.first << "," << phi1 << "," << phi0 << "," << p1 << "," << p0 << "," << sen << endl;
                 ogroup_sens_map[make_pair(par_name_1,gphi.first)].add(sen);
             }

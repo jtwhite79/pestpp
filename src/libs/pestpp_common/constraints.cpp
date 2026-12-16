@@ -1880,8 +1880,10 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 			//current constraint value
 			pt_offset = cvec[gt_idx] - old_constraint_val;
 			new_constraint_val = cvec[gt_idx];
-			post_constraint_offset[name] = -pt_offset;
-			prior_constraint_offset[name] = -pt_offset;
+			//the offset is added to the sim value, so it is shifted minus sim for both senses
+			//(pt_offset is already negative here when the shift is down), as the fosm path stores it
+			post_constraint_offset[name] = pt_offset;
+			prior_constraint_offset[name] = pt_offset;
 
 		}
 		else

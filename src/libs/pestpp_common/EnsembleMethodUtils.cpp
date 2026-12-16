@@ -330,7 +330,25 @@ void EnsembleSolver::update_multimodal_components(const double mm_alpha) {
         throw runtime_error("ies_multimodal_phi_weight must be in [0,1], not " + to_string(phi_weight));
     int num_threads = pest_scenario.get_pestpp_options().get_ies_num_threads();
     Eigen::SparseMatrix<double> parcov_inv = parcov.inv().get_matrix();
-    Eigen::MatrixXd wmat = weights.get_eigen(vector<string>(),act_obs_names);
+    //the weight rows are paired with oe's rows below by position, so put them in oe's
+    //realization order by name when the weight ensemble has them all (a weights csv keeps
+    //its own row order)
+    Eigen::MatrixXd wmat;
+    {
+        vector<string> wrn = weights.get_real_names(), orn = oe.get_real_names();
+        set<string> wset(wrn.begin(), wrn.end());
+        bool have_all = true;
+        for (auto& n : orn)
+            if (wset.find(n) == wset.end())
+            {
+                have_all = false;
+                break;
+            }
+        if (have_all)
+            wmat = weights.get_eigen(orn, act_obs_names);
+        else
+            wmat = weights.get_eigen(vector<string>(), act_obs_names);
+    }
 	map<string, int> real_map = pe.get_real_map();
 	oe.update_var_map();
 	map<string, int> ovar_map = oe.get_var_map();
@@ -1125,13 +1143,19 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
         if ((center_on.size() > 0) && (center_on != MEDIAN_CENTER_ON_NAME))
         {
 
+            //look the weights up in the weight ensemble's own rows and columns.  oe here has
+            //only the obs in the solve, so its column positions are not the weight
+            //ensemble's once obs have been dropped (e.g. ies_drop_conflicts)
             map<string, int> oreal_map = oe.get_real_map();
-            int ireal = oreal_map.at(obs_center_on);
-            map<string, int> ovar_map = oe.get_var_map();
+            weights.update_var_map();
+            map<string, int> wvar_map = weights.get_var_map();
+            map<string, int> wreal_map = weights.get_real_map();
+            auto wit = wreal_map.find(obs_center_on);
+            int ireal = (wit != wreal_map.end()) ? wit->second : oreal_map.at(obs_center_on);
             int ii = 0;
             for (auto &aon : act_obs_names)
             {
-                q_vec[ii] = weights.get_eigen_ptr()->coeff(ireal, ovar_map.at(aon));
+                q_vec[ii] = weights.get_eigen_ptr()->coeff(ireal, wvar_map.at(aon));
                 ii++;
             }
         }

@@ -258,6 +258,9 @@ protected:
 	MouMateType get_mattype();
 	vector<MouGenType> get_gen_types();
 	bool get_risk_obj() const { return pest_scenario.get_pestpp_options().get_mou_risk_obj(); }
+	//protected so the selftest can check the sbx children directly
+	void get_sbx_child_values(const double& p1, const double& p2, const double& lbnd, 
+		const double& ubnd, const double& eta, double& rnd, double& c1, double& c2);
 private:
 	double epsilon = 1.0e-15;
 	Pest& pest_scenario;
@@ -420,8 +423,6 @@ private:
 	Eigen::VectorXd hybrid_pm(Eigen::VectorXd& parent1, double mutation_probability, double disrupt_probabilty, 
 		vector<string>& _dv_names, Parameters& lbnd, Parameters& ubnd);
 	pair<double, double> get_betas(double v1, double v2, double distribution_index);
-	void get_sbx_child_values(const double& p1, const double& p2, const double& lbnd, 
-		const double& ubnd, const double& eta, double& rnd, double& c1, double& c2);
 
 
 	pair<Parameters, Observations> get_optimal_solution(ParameterEnsemble& _dp, ObservationEnsemble& _oe, string& opt_member_name);

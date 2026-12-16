@@ -794,6 +794,10 @@ void RunManagerPanther::begin_batch()
 	// that called in - which is what makes the partial-results path single-threaded.
 	pause_idle();
 	batch_open = true;
+	// a STOP_BATCH from the observer ends the batch it was given in.  left set, the next
+	// batch's scheduling loop broke before listening, so through the api run_slice() never
+	// read an agent result and the batch loop spun forever
+	progress_stop_requested = false;
 	stringstream ss;
 	model_runs_done = 0;
 	model_runs_failed = 0;

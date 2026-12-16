@@ -572,7 +572,8 @@ Covariance Ensemble::get_diagonal_cov_matrix()
 	for (int j = 0; j < var_names.size(); j++)
 	{
 		//calc variance for this var_name
-		var = (reals.col(j).cwiseProduct(reals.col(j))).sum() / num_reals;
+		//from the anomalies, not the raw values (that was the mean square, not the variance)
+		var = (meandiff.col(j).cwiseProduct(meandiff.col(j))).sum() / max(num_reals - 1.0, 1.0);
 		//if (var == 0.0)
 		if (var <=1.0e-30)
 		{
@@ -1593,6 +1594,28 @@ pair<map<string,int>, map<string, int>> Ensemble::prepare_csv(const vector<strin
 		}
 	}
 
+	//a realization name used twice collapses to one entry below, so the matrix would be
+	//sized for fewer realizations than the csv holds and the reader would write past its end
+	{
+		vector<string> rnames;
+		if (csv_by_reals)
+			rnames = index_tokens;
+		else if (header_tokens.size() > 1)
+			rnames = vector<string>(header_tokens.begin() + 1, header_tokens.end());
+		set<string> seen, dups;
+		for (auto& rn : rnames)
+			if (!seen.insert(rn).second)
+				dups.insert(rn);
+		if (dups.size() > 0)
+		{
+			stringstream dss;
+			dss << dups.size() << " realization name(s) used more than once in the csv file:";
+			for (auto& d : dups)
+				dss << " " << d;
+			throw_ensemble_error(dss.str());
+		}
+	}
+
 	vector<string> header_names;
 	map<string, int> header_info,index_info;
 	hset.clear();
@@ -2381,8 +2404,15 @@ void Ensemble::read_csv_by_vars(int num_reals, ifstream &csv, map<string, int> &
 			ss << "error converting token '" << tokens[0] << "' to <string> var_name on line " << lcount << ": " << line << endl << e.what();
 			throw runtime_error(ss.str());
 		}
-		//real_names.push_back(real_id);
-		var_idx = var_map[var_name];
+		//a row for a name not in the ensemble is skipped (as extra columns are when the csv
+		//is by reals).  var_map[] would have handed back column 0 and overwritten it
+		auto vit = var_map.find(var_name);
+		if (vit == var_map.end())
+		{
+			lcount++;
+			continue;
+		}
+		var_idx = vit->second;
 		for (auto &hi : header_info)
 		{
 			try

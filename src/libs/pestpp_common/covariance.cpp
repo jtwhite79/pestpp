@@ -1608,6 +1608,10 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 		{
 			if (line.find("STANDARD_DEVIATION") != string::npos)
 			{
+				// std_multiplier applies to every std in this block, wherever it is listed in
+				// the block, so the variances are scaled once the block is read
+				double std_mlt = 1.0;
+				size_t block_start = triplet_list.size();
 				while (true)
 				{
 					if (!getline(in, line))
@@ -1623,7 +1627,6 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 					pest_utils::tokenize(line, tokens);
 					pest_utils::convert_ip(tokens[1], val);
 					name = tokens[0];
-					double std_mlt = 1.0;
 					if (name == "STD_MULTIPLIER")
 					{
 						std_mlt = val;
@@ -1632,9 +1635,12 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 					if (find(names.begin(), names.end(), name) != names.end())
 						throw runtime_error(name + " listed more than once in uncertainty file:" + filename);
 					names.push_back(tokens[0]);
-					triplet_list.push_back(Eigen::Triplet<double>(irow, jcol, (val * std_mlt)*(val * std_mlt)));
+					triplet_list.push_back(Eigen::Triplet<double>(irow, jcol, val * val));
 					irow++, jcol++;
 				}
+				for (size_t i = block_start; i < triplet_list.size(); i++)
+					triplet_list[i] = Eigen::Triplet<double>(triplet_list[i].row(), triplet_list[i].col(),
+						triplet_list[i].value() * std_mlt * std_mlt);
 
 			}
 			else if (line.find("COVARIANCE_MATRIX") != string::npos)

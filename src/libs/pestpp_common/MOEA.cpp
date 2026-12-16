@@ -4401,7 +4401,8 @@ ParameterEnsemble MOEA::generate_population()
 		if (new_pop.shape().first == 0)
 			new_pop = p;
 		else
-			new_pop.append_other_rows(p);
+			//the base class append drops the per-member fixed values of the appended rows
+			new_pop.append_rows_with_fixed(p, p.get_real_names());
 	}
 
 	if ((pest_scenario.get_pestpp_options().get_mou_shuffle_fixed_pars()) && (new_pop.get_fixed_info().get_map_size() > 0))
@@ -5836,7 +5837,8 @@ ParameterEnsemble MOEA::generate_simplex_population(int num_members, ParameterEn
         //now generate the step factor reflections
         for (auto& f : step_factors)
         {
-            new_reals.row(i_newreal) = reflected * f;
+            //the reflected point: the centroid plus the scaled step away from the worst
+            new_reals.row(i_newreal) = best_centroid + (reflected * f);
             //get a new name for this individual
             ss.str("");
             ss << "simplex_k" << k << "_f" << setprecision(2) << f;
@@ -6027,8 +6029,10 @@ ParameterEnsemble MOEA::generate_pm_population(int num_members, ParameterEnsembl
 {
 	message(1, "generating PM population of size", num_members);
 	_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
-	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
-	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	//bounds for every column in dp, not just the dec vars: dp can also hold adjustable pars
+	//that are not dec vars, and a missing name read as bounds of 0 and 0
+	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(_dp.get_var_names());
+	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(_dp.get_var_names());
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
 	vector<int> selected;
@@ -6233,8 +6237,10 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 	vector<string> _dv_names = _dp.get_var_names();
 	string new_name;
 
-	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
-	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	//bounds for every column in dp, not just the dec vars: dp can also hold adjustable pars
+	//that are not dec vars, and a missing name read as bounds of 0 and 0
+	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(_dp.get_var_names());
+	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(_dp.get_var_names());
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
 	Eigen::VectorXd parent1, parent2;
@@ -6275,6 +6281,8 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 		new_name = get_new_member_name("sbx");
 		write_lineage(lin, new_name, vector<string>{real_names[p1_idx], real_names[p2_idx]});
 		new_member_names.push_back(new_name);
+		//both children need a parent for their per-member fixed values, not just the second
+		primary_parent_map[new_name] = real_names[p1_idx];
 		//cout << i_member << "," << p1_idx << "," << p2_idx << new_names[new_names.size() - 1] << endl;
 		i_member++;
 		if (i_member >= num_members)
@@ -6976,7 +6984,8 @@ void MOEA::get_sbx_child_values(const double& p1, const double& p2, const double
 	{
 		betaq = pow((1.0 / (2.0 - (rnd * alpha))), (1.0 / (eta + 1.0)));
 	}
-	c2 = 0.5 * ((y1 + y2) - betaq * (y2 - y1));
+	//the second child sits above the midpoint (plus betaq), the first below it
+	c2 = 0.5 * ((y1 + y2) + betaq * (y2 - y1));
 	c2 = max(lbnd, c2);
 	c2 = min(ubnd, c2);
 
