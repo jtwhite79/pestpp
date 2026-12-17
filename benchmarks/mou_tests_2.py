@@ -3966,8 +3966,8 @@ def mou_stack_stdev_summary_test(_exe_path=None):
     assert rc == 0, out[-1500:]
     ns = pd.read_csv(os.path.join(m_d, "mg.0.nested.obs_stack.csv"), index_col=0)
     ns.columns = ns.columns.str.lower()
-    # the per-member stack stdev the same way pest++ computes it (divided by n)
-    st = ns.groupby(ns.index.map(_mg_member)).c1.std(ddof=0)
+    # the per-member stack stdev the same way pest++ computes it (the sample stdev, divided by n-1)
+    st = ns.groupby(ns.index.map(_mg_member)).c1.std(ddof=1)
     lines = rec.splitlines()
     row = None
     for i, l in enumerate(lines):
@@ -3980,6 +3980,117 @@ def mou_stack_stdev_summary_test(_exe_path=None):
         "the summary does not match the saved stacks at all (count/mean): {0}".format(row)
     want = st.std(ddof=1)
     assert abs(sd - want) <= 0.05 * want, "summary stdev {0:.6g}, stdev of the members' stack stdevs {1:.6g}".format(sd, want)
+
+
+def mou_shared_stack_no_variance_test(_exe_path=None):
+    """an objective with no stack variance has to come through the risk shift unchanged, for
+    members with their own stack and for members that share other members' stacks.
+
+    obj1 is a model output that only depends on the dec vars, so every stack gives it a stdev
+    of zero and its shift has to be zero.  obj2 and c1 do move with the stack pars.  stacks are
+    run at generation 0 only, so every member of the later generations shares stacks.
+
+    releases 5.2.12 to 5.2.27 shifted a sharing member with the raw values of the stacks it
+    shared, not with their spread: its obj1 became a blend of its neighbours' obj1 (off by up
+    to 15 where obj1 ranges over 3 to 39 on this problem) and its obj2 "margin" ranged from -1.1
+    to +1.0 where the real one is about +0.17."""
+    import subprocess
+    m_d = os.path.join("mou_tests", "shared_stack_no_variance")
+    if os.path.exists(m_d):
+        shutil.rmtree(m_d)
+    os.makedirs(m_d)
+    pnames = ["d1", "d2", "d3", "d4", "u1", "u2"]
+    onames = ["obj1", "obj2", "c1"]
+    with open(os.path.join(m_d, "par.tpl"), "w") as f:
+        f.write("ptf ~\n")
+        for n in pnames:
+            f.write("{0} ~  {0}   ~\n".format(n))
+    with open(os.path.join(m_d, "obs.ins"), "w") as f:
+        f.write("pif ~\n")
+        for n in onames:
+            f.write("l1 w !{0}!\n".format(n))
+    with open(os.path.join(m_d, "obs.dat"), "w") as f:
+        for n in onames:
+            f.write("{0} 0.0\n".format(n))
+    with open(os.path.join(m_d, "model.py"), "w") as f:
+        f.write("p = {}\n")
+        f.write("for l in open('par.dat'):\n")
+        f.write("    r = l.split()\n")
+        f.write("    if len(r) == 2:\n")
+        f.write("        p[r[0]] = float(r[1])\n")
+        f.write("d = [p['d1'], p['d2'], p['d3'], p['d4']]\n")
+        f.write("obj1 = 10.0 * sum(d)\n")
+        f.write("obj2 = sum([(1.0 - x) ** 2 for x in d]) + 0.5 * p['u1']\n")
+        f.write("c1 = d[0] + d[1] + 0.3 * p['u2'] * (0.5 + d[2])\n")
+        f.write("with open('obs.dat', 'w') as f:\n")
+        f.write("    f.write('obj1 {0:20.12E}\\nobj2 {1:20.12E}\\nc1 {2:20.12E}\\n'.format(obj1, obj2, c1))\n")
+    pst = pyemu.Pst.from_io_files(os.path.join(m_d, "par.tpl"), os.path.join(m_d, "par.dat"),
+                                  os.path.join(m_d, "obs.ins"), os.path.join(m_d, "obs.dat"), pst_path=".")
+    par = pst.parameter_data
+    par.loc[:, "partrans"] = "none"
+    par.loc[:, "parval1"] = 0.5
+    par.loc[:, "parlbnd"] = 0.0
+    par.loc[:, "parubnd"] = 1.0
+    par.loc[["d1", "d2", "d3", "d4"], "pargp"] = "decvars"
+    par.loc[["u1", "u2"], "pargp"] = "unc"
+    par.loc[["u1", "u2"], "parval1"] = 0.0
+    par.loc[["u1", "u2"], "parlbnd"] = -1.0
+    obs = pst.observation_data
+    obs.loc[:, "weight"] = 1.0
+    obs.loc[["obj1", "obj2"], "obgnme"] = "less_than_obj"
+    obs.loc["c1", "obgnme"] = "less_than_c"
+    obs.loc["c1", "obsval"] = 1.5
+    pst.model_command = ["python model.py"]
+    ngen = 3
+    pst.control_data.noptmax = ngen
+    pst.pestpp_options = {"mou_objectives": "obj1,obj2", "opt_dec_var_groups": "decvars", "opt_risk": 0.8,
+                          "opt_stack_size": 10, "opt_chance_points": "all",
+                          # stacks at generation 0 only: later members have to share them
+                          "opt_recalc_fosm_every": 100,
+                          "mou_population_size": 20, "mou_generator": "pso", "mou_save_population_every": 1,
+                          "random_seed": 42}
+    pst.write(os.path.join(m_d, "mg.pst"))
+    exe = os.path.abspath(_exe_path if _exe_path is not None else os.path.join(m_d, exe_path))
+    if not os.path.exists(exe):
+        exe = os.path.abspath(_exe_path if _exe_path is not None else exe_path)
+    p = subprocess.run([exe, "mg.pst"], cwd=m_d, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-1500:]
+
+    dnames = ["d1", "d2", "d3", "d4"]
+    nshared = 0
+    own_stack_shift = None
+    for g in range(ngen + 1):
+        f_dv = "mg.0.dv_pop.csv" if g == 0 else "mg.{0}.chance.dv_pop.csv".format(g)
+        dv = pd.read_csv(os.path.join(m_d, f_dv), index_col=0)
+        dv.columns = dv.columns.str.lower()
+        shifted = pd.read_csv(os.path.join(m_d, "mg.{0}.chance.obs_pop.csv".format(g)), index_col=0)
+        shifted.columns = shifted.columns.str.lower()
+        members = [m for m in dv.index if m in shifted.index]
+        assert len(members) >= 20, "generation {0}: only {1} members in both the dv and shifted obs populations".format(g, len(members))
+        # what the model gives each member, straight from its dec vars
+        own_obj1 = 10.0 * dv.loc[members, dnames].sum(axis=1)
+        own_obj2 = ((1.0 - dv.loc[members, dnames]) ** 2).sum(axis=1)
+        d1 = (shifted.loc[members, "obj1"] - own_obj1).abs()
+        print("generation", g, "members", len(members), "max |shifted obj1 - own obj1|", d1.max())
+        # the pops are saved with about 6 significant digits
+        assert d1.max() < 1.0e-4, "generation {0}: obj1 has no stack variance but member '{1}' was shifted by {2:.5g}".format(
+            g, d1.idxmax(), d1.max())
+        shift2 = shifted.loc[members, "obj2"] - own_obj2
+        print("generation", g, "obj2 shift min", shift2.min(), "max", shift2.max())
+        if g == 0:
+            # every member has its own stack here and the stack pars enter obj2 the same way
+            # for all of them, so they all get the same shift
+            own_stack_shift = shift2.median()
+            assert own_stack_shift > 0.05, "generation 0: obj2 shift {0:.5g}, expected a margin above the mean at risk 0.8".format(own_stack_shift)
+        # a sharing member's shift is a blend of its neighbours' spreads, so it stays near the
+        # shift of a member with its own stack: 0.173 to 0.186 against 0.173 when this was written
+        assert shift2.min() > 0.5 * own_stack_shift and shift2.max() < 1.5 * own_stack_shift, \
+            "generation {0}: obj2 shifts {1:.5g} to {2:.5g}, expected near {3:.5g}".format(g, shift2.min(), shift2.max(), own_stack_shift)
+        if g > 0:
+            ss = pd.read_csv(os.path.join(m_d, "mg.{0}.population_stack_summary.csv".format(g)))
+            nshared += int((ss.member != ss.map_to_member).sum())
+    # the later generations have to have shared stacks, or this did not test the sharing
+    assert nshared > 0, "no member shared another member's stack"
 
 
 def mou_log_dec_var_spread_test(_exe_path=None):

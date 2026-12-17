@@ -14481,12 +14481,13 @@ struct RevSqpRun
 };
 
 static RevSqpRun rev_sqp_run(const string& name, const vector<string>& par_lines, const vector<string>& pi_lines,
-    const vector<string>& extra_groups, vector<string> opts, std::function<void(Parameters&, Observations&)> model, int niter)
+    const vector<string>& extra_groups, vector<string> opts, std::function<void(Parameters&, Observations&)> model, int niter,
+    const string& obj_name = "obj")
 {
     RevSqpRun r;
     vector<string> groups = { "obgnme", "l_c" };
     groups.insert(groups.end(), extra_groups.begin(), extra_groups.end());
-    opts.push_back("++opt_obj_func(obj)");
+    opts.push_back("++opt_obj_func(" + obj_name + ")");
     opts.push_back("++sqp_num_reals(10)");
     opts.push_back("++random_seed(42)");
     kt_write_pst(name, par_lines, {}, { "obj 0.0 0.0 obgnme", "o2 1000.0 1.0 l_c" }, groups, pi_lines, opts);
@@ -15605,6 +15606,780 @@ static void test_ies_mm_autoadaloc_run()
     kt_cleanup_prefix(name);
 }
 
+// ---- sqp linear algebra: the pieces on their own and working together --------------------
+// the kkt solves, the bfgs update and the trust region steps are checked against a plain
+// dense solve or the textbook property they should have (nocedal and wright), on small
+// made-up problems.  no model runs
+
+struct SqpPredRed { typedef double (SeqQuadProgram::* type)(const Eigen::VectorXd&, const Eigen::VectorXd&); friend type sqp_private(SqpPredRed); };
+template struct SqpPrivate<SqpPredRed, &SeqQuadProgram::compute_predicted_reduction>;
+
+// repeatable made-up numbers in -1 to 1, the same on every platform
+struct SqpLaRand
+{
+    std::mt19937 g;
+    SqpLaRand(unsigned seed) : g(seed) {}
+    double u() { return 2.0 * ((double)g() / 4294967296.0) - 1.0; }
+    Eigen::VectorXd vec(int n)
+    {
+        Eigen::VectorXd v(n);
+        for (int i = 0; i < n; i++) v[i] = u();
+        return v;
+    }
+    Eigen::MatrixXd mat(int r, int c)
+    {
+        Eigen::MatrixXd m(r, c);
+        for (int i = 0; i < r; i++)
+            for (int j = 0; j < c; j++) m(i, j) = u();
+        return m;
+    }
+    // symmetric positive definite, eigenvalues from about 1 up
+    Eigen::MatrixXd spd(int n)
+    {
+        Eigen::MatrixXd m = mat(n, n);
+        return m * m.transpose() + Eigen::MatrixXd::Identity(n, n);
+    }
+};
+
+// the step and multipliers of: minimise g.p + 0.5 p.G.p with A p = -c, by one dense solve.
+// the multipliers satisfy A^T lm = g + G p
+static pair<Eigen::VectorXd, Eigen::VectorXd> sqp_la_dense_kkt(const Eigen::MatrixXd& G, const Eigen::MatrixXd& A,
+    const Eigen::VectorXd& c, const Eigen::VectorXd& g)
+{
+    int n = (int)G.rows(), m = (int)A.rows();
+    Eigen::MatrixXd K = Eigen::MatrixXd::Zero(n + m, n + m);
+    K.topLeftCorner(n, n) = G;
+    K.topRightCorner(n, m) = -A.transpose();
+    K.bottomLeftCorner(m, n) = A;
+    Eigen::VectorXd rhs(n + m);
+    rhs.head(n) = -g;
+    rhs.tail(m) = -c;
+    Eigen::VectorXd x = K.fullPivLu().solve(rhs);
+    return make_pair(Eigen::VectorXd(x.head(n)), Eigen::VectorXd(x.tail(m)));
+}
+
+static string sqp_la_num(double v)
+{
+    stringstream ss;
+    ss << setprecision(4) << v;
+    return ss.str();
+}
+
+// the checks of a test are worked out with cout captured, and reported after it is put back
+typedef vector<pair<bool, string>> SqpLaChecks;
+static void sqp_la_report(const SqpLaChecks& checks, const string& what, const string& err)
+{
+    CHK(err.empty(), what + " run: " + err);
+    for (auto& c : checks)
+        CHK(c.first, c.second);
+}
+
+// both kkt solves against the dense solve, over several sizes: one constraint, several, and
+// as many constraints as dec vars (no null space left)
+static void test_sqp_la_kkt_matches_dense()
+{
+    cout << "[sqp kkt: null space and direct solves match a dense solve]" << endl;
+    string name = "selftest_sqp_la_kkt";
+    vector<pair<int, int>> sizes = { { 3, 1 }, { 5, 2 }, { 8, 3 }, { 6, 5 }, { 4, 4 } };
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        unsigned seed = 100;
+        for (auto& nm : sizes)
+        {
+            int n = nm.first, m = nm.second;
+            SqpLaRand r(seed++);
+            Eigen::MatrixXd G = r.spd(n), A = r.mat(m, n);
+            Eigen::VectorXd c = r.vec(m), g = r.vec(n);
+            auto ref = sqp_la_dense_kkt(G, A, c, g);
+            RevSqpUnit u(name, n);
+            string label = to_string(n) + " dec vars, " + to_string(m) + " constraints";
+            for (int null_space = 1; null_space >= 0; null_space--)
+            {
+                string how = null_space ? "null space" : "direct";
+                auto x = u.kkt(null_space == 1, G, A, c, g);
+                double scale_p = max(ref.first.norm(), 1.0), scale_l = max(ref.second.norm(), 1.0);
+                bool sized = (x.first.size() == n) && (x.second.size() == m);
+                double dp = sized ? (x.first - ref.first).norm() / scale_p : 1.0e30;
+                double dl = sized ? (x.second - ref.second).norm() / scale_l : 1.0e30;
+                double feas = sized ? (A * x.first + c).norm() : 1.0e30;
+                double stat = sized ? (A.transpose() * x.second - g - G * x.first).norm() : 1.0e30;
+                chk.push_back({ dp < 1.0e-8, label + ", " + how + ": the step matches the dense solve (relative difference " + sqp_la_num(dp) + ")" });
+                chk.push_back({ dl < 1.0e-8, label + ", " + how + ": the multipliers match the dense solve (relative difference " + sqp_la_num(dl) + ")" });
+                chk.push_back({ feas < 1.0e-8, label + ", " + how + ": A p = -c (size of A p + c is " + sqp_la_num(feas) + ")" });
+                chk.push_back({ stat < 1.0e-8, label + ", " + how + ": A^T lm = g + G p (size of the difference is " + sqp_la_num(stat) + ")" });
+            }
+        }
+    });
+    sqp_la_report(chk, "the kkt solves", err);
+}
+
+// scaling a constraint (its row of A and its residual by the same number) is the same
+// constraint: the step does not change and its multiplier is divided by that number.  and
+// with no constraints both solves give the newton step
+static void test_sqp_la_kkt_scaling_and_unconstrained()
+{
+    cout << "[sqp kkt: constraint scaling, and the unconstrained step]" << endl;
+    string name = "selftest_sqp_la_kktscale";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 6, m = 3;
+        SqpLaRand r(7);
+        Eigen::MatrixXd G = r.spd(n), A = r.mat(m, n);
+        Eigen::VectorXd c = r.vec(m), g = r.vec(n);
+        Eigen::VectorXd d(m);
+        d << 1000.0, 1.0e-3, -5.0;
+        Eigen::MatrixXd As = d.asDiagonal() * A;
+        Eigen::VectorXd cs = d.cwiseProduct(c);
+        RevSqpUnit u(name, n);
+        for (int null_space = 1; null_space >= 0; null_space--)
+        {
+            string how = null_space ? "null space" : "direct";
+            auto x = u.kkt(null_space == 1, G, A, c, g);
+            auto xs = u.kkt(null_space == 1, G, As, cs, g);
+            bool sized = (xs.first.size() == n) && (xs.second.size() == m) && (x.second.size() == m);
+            double dp = sized ? (xs.first - x.first).norm() / max(x.first.norm(), 1.0) : 1.0e30;
+            Eigen::VectorXd want = sized ? Eigen::VectorXd(x.second.cwiseQuotient(d)) : Eigen::VectorXd();
+            double dl = sized ? (xs.second - want).norm() / max(want.norm(), 1.0) : 1.0e30;
+            chk.push_back({ dp < 1.0e-7, how + ": rows scaled by 1000, 0.001 and -5 give the same step (relative difference " + sqp_la_num(dp) + ")" });
+            chk.push_back({ dl < 1.0e-7, how + ": each multiplier is divided by its row's scale (relative difference " + sqp_la_num(dl) + ")" });
+        }
+        // no constraints
+        Eigen::VectorXd newton = -G.ldlt().solve(g);
+        Eigen::MatrixXd A0(0, n);
+        Eigen::VectorXd c0(0);
+        for (int null_space = 1; null_space >= 0; null_space--)
+        {
+            string how = null_space ? "null space" : "direct";
+            auto x = u.kkt(null_space == 1, G, A0, c0, g);
+            double dp = (x.first.size() == n) ? (x.first - newton).norm() / max(newton.norm(), 1.0) : 1.0e30;
+            chk.push_back({ (dp < 1.0e-8) && (x.second.size() == 0), how + ": with no constraints the step is the newton step -G^-1 g (relative difference " + sqp_la_num(dp) + ")" });
+        }
+    });
+    sqp_la_report(chk, "the scaled kkt solves", err);
+}
+
+// the same constraint listed twice is one constraint.  the null space solve drops the copy
+// and gives the step of the problem without it
+static void test_sqp_la_kkt_repeated_constraint()
+{
+    cout << "[sqp kkt: a repeated constraint]" << endl;
+    string name = "selftest_sqp_la_kktrep";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 5;
+        SqpLaRand r(21);
+        Eigen::MatrixXd G = r.spd(n), A = r.mat(2, n);
+        Eigen::VectorXd c = r.vec(2), g = r.vec(n);
+        Eigen::MatrixXd A3(3, n);
+        A3.row(0) = A.row(0);
+        A3.row(1) = A.row(1);
+        A3.row(2) = 2.0 * A.row(0);
+        Eigen::VectorXd c3(3);
+        c3 << c[0], c[1], 2.0 * c[0];
+        auto ref = sqp_la_dense_kkt(G, A, c, g);
+        RevSqpUnit u(name, n);
+        vector<string> cn = { "C1", "C2", "C3" };
+        auto x = ((*u.sqp).*sqp_private(SqpKktNull()))(G, A3, c3, g, &cn);
+        double dp = (x.first.size() == n) ? (x.first - ref.first).norm() / max(ref.first.norm(), 1.0) : 1.0e30;
+        chk.push_back({ dp < 1.0e-7, "null space: with constraint 1 listed again (times 2) the step is the step without the copy (relative difference " + sqp_la_num(dp) + ")" });
+        chk.push_back({ (cn.size() == 2) && (x.second.size() == 2), "null space: 2 constraints and 2 multipliers are left, got " + to_string(cn.size()) + " and " + to_string(x.second.size()) });
+        double feas = (x.first.size() == n) ? (A * x.first + c).norm() : 1.0e30;
+        chk.push_back({ feas < 1.0e-7, "null space: the step puts both constraints on their limits (size of A p + c is " + sqp_la_num(feas) + ")" });
+    });
+    sqp_la_report(chk, "the repeated constraint solve", err);
+}
+
+// the sign of a multiplier says whether its constraint should stay in the working set.  the
+// constraint is x1 >= 0, on its limit.  an objective that pulls x1 down pushes into it
+// (multiplier positive, the step stays on it); one that pulls x1 up wants to leave it
+// (multiplier negative, and the free step moves off it the allowed way)
+static void test_sqp_la_multiplier_sign()
+{
+    cout << "[sqp kkt: the multiplier sign says whether a constraint should stay]" << endl;
+    string name = "selftest_sqp_la_lmsign";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        Eigen::MatrixXd G = Eigen::MatrixXd::Identity(2, 2), A(1, 2), A0(0, 2);
+        A << 1.0, 0.0;
+        Eigen::VectorXd c(1), c0(0), g_in(2), g_out(2);
+        c << 0.0;
+        g_in << 2.0, 1.0;
+        g_out << -2.0, 1.0;
+        RevSqpUnit u(name, 2);
+        for (int null_space = 1; null_space >= 0; null_space--)
+        {
+            string how = null_space ? "null space" : "direct";
+            auto x_in = u.kkt(null_space == 1, G, A, c, g_in), x_out = u.kkt(null_space == 1, G, A, c, g_out);
+            auto free_out = u.kkt(null_space == 1, G, A0, c0, g_out);
+            bool sized = (x_in.second.size() == 1) && (x_out.second.size() == 1) && (free_out.first.size() == 2);
+            chk.push_back({ sized && (abs(x_in.second[0] - 2.0) < 1.0e-8), how + ": gradient (2,1) pushes into x1 >= 0, the multiplier should be +2, got " + (sized ? sqp_la_num(x_in.second[0]) : string("nothing")) });
+            chk.push_back({ sized && (abs(x_out.second[0] + 2.0) < 1.0e-8), how + ": gradient (-2,1) pulls away from x1 >= 0, the multiplier should be -2, got " + (sized ? sqp_la_num(x_out.second[0]) : string("nothing")) });
+            chk.push_back({ sized && (abs(x_in.first[0]) < 1.0e-8) && (abs(x_out.first[0]) < 1.0e-8), how + ": with the constraint held, x1 does not move either way" });
+            chk.push_back({ sized && (free_out.first[0] > 0.0), how + ": with the constraint let go (as the negative multiplier says), x1 moves up into the allowed side: " + (sized ? sqp_la_num(free_out.first[0]) : string("nothing")) });
+        }
+    });
+    sqp_la_report(chk, "the multiplier sign solves", err);
+}
+
+// the bfgs update: what it has to satisfy for any step s and gradient change y with s.y > 0
+// (nocedal and wright 6.6, 6.19): the new matrix is symmetric, positive definite, and maps
+// s to y.  with damping (s.y too small or negative) it stays positive definite
+static void test_sqp_la_bfgs_properties()
+{
+    cout << "[sqp bfgs: symmetric, positive definite, and B s = y]" << endl;
+    string name = "selftest_sqp_la_bfgs";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 5;
+        RevSqpUnit u(name, n);
+        for (unsigned seed = 1; seed <= 4; seed++)
+        {
+            SqpLaRand r(40 + seed);
+            Eigen::MatrixXd Q = r.spd(n), B0 = r.spd(n);
+            Eigen::VectorXd s = r.vec(n);
+            // curvature along s that is at least as big as B0 has, so there is no damping
+            Eigen::VectorXd y = Q * s + B0 * s;
+            u.set_hessian(B0);
+            bool ok = ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+            Eigen::MatrixXd B = u.get_hessian();
+            string label = "case " + to_string(seed);
+            double sym = (B - B.transpose()).cwiseAbs().maxCoeff();
+            double secant = (B * s - y).norm() / y.norm();
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(0.5 * (B + B.transpose()));
+            chk.push_back({ ok, label + ": the update is made" });
+            chk.push_back({ sym < 1.0e-10, label + ": the new matrix is symmetric (largest difference " + sqp_la_num(sym) + ")" });
+            chk.push_back({ secant < 1.0e-8, label + ": B s = y (relative difference " + sqp_la_num(secant) + ")" });
+            chk.push_back({ eig.eigenvalues().minCoeff() > 0.0, label + ": the new matrix is positive definite (smallest eigenvalue " + sqp_la_num(eig.eigenvalues().minCoeff()) + ")" });
+            // what the update leaves alone: a direction z with z.B0.s = 0 and z.y = 0 keeps z.B.z
+            Eigen::MatrixXd two(2, n);
+            two.row(0) = (B0 * s).transpose();
+            two.row(1) = y.transpose();
+            Eigen::MatrixXd kern = two.fullPivLu().kernel();
+            Eigen::VectorXd z = kern.col(0);
+            double keep = abs(z.dot(B * z) - z.dot(B0 * z)) / abs(z.dot(B0 * z));
+            chk.push_back({ keep < 1.0e-8, label + ": a direction the update cannot see keeps its curvature (relative change " + sqp_la_num(keep) + ")" });
+        }
+        // negative curvature: damping has to keep the matrix positive definite, with
+        // s.B.s for the damped update at the damping factor (0.2) times what it was
+        for (unsigned seed = 1; seed <= 3; seed++)
+        {
+            SqpLaRand r(60 + seed);
+            Eigen::MatrixXd B0 = r.spd(n);
+            Eigen::VectorXd s = r.vec(n);
+            Eigen::VectorXd y = -1.0 * (B0 * s) + 0.1 * r.vec(n);
+            double sBs0 = s.dot(B0 * s);
+            u.set_hessian(B0);
+            bool ok = ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+            Eigen::MatrixXd B = u.get_hessian();
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(0.5 * (B + B.transpose()));
+            string label = "negative curvature case " + to_string(seed);
+            chk.push_back({ ok && (s.dot(y) < 0.0), label + ": s.y is negative (" + sqp_la_num(s.dot(y)) + ") and the damped update is made" });
+            chk.push_back({ eig.eigenvalues().minCoeff() > 0.0, label + ": the damped matrix is positive definite (smallest eigenvalue " + sqp_la_num(eig.eigenvalues().minCoeff()) + ")" });
+            double ratio = s.dot(B * s) / sBs0;
+            chk.push_back({ abs(ratio - 0.2) < 1.0e-8, label + ": s.B.s after damping is 0.2 of what it was (ratio " + sqp_la_num(ratio) + ")" });
+        }
+    });
+    sqp_la_report(chk, "the bfgs updates", err);
+}
+
+// the dogleg step (nocedal and wright 4.3): never longer than the radius, the newton step
+// when that fits, straight down the gradient when the radius is very small, and a bigger
+// radius never gives a worse value of the model g.p + 0.5 p.B.p
+static void test_sqp_la_dogleg_properties()
+{
+    cout << "[sqp dogleg: inside the radius, newton when it fits, better with a bigger radius]" << endl;
+    string name = "selftest_sqp_la_dogleg";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 4;
+        RevSqpUnit u(name, n);
+        for (unsigned seed = 1; seed <= 3; seed++)
+        {
+            SqpLaRand r(80 + seed);
+            Eigen::MatrixXd B = r.spd(n);
+            Eigen::VectorXd g = r.vec(n);
+            Eigen::VectorXd newton = -B.ldlt().solve(g);
+            auto model = [&](const Eigen::VectorXd& p) { return g.dot(p) + 0.5 * p.dot(B * p); };
+            string label = "case " + to_string(seed);
+            vector<double> radii = { 1.0e-3, 0.05, 0.2, 0.5, 1.0, 2.0, 10.0 };
+            double last = 1.0e300, worst_len = 0.0, worst_rise = -1.0e300;
+            bool sized = true;
+            Eigen::VectorXd p_small, p_big;
+            for (double rad : radii)
+            {
+                Eigen::VectorXd p = ((*u.sqp).*sqp_private(SqpDogleg()))(B, g, rad);
+                if (p.size() != n) { sized = false; break; }
+                worst_len = max(worst_len, p.norm() / rad);
+                double mv = model(p);
+                worst_rise = max(worst_rise, mv - last);
+                last = mv;
+                if (rad == radii.front()) p_small = p;
+                if (rad == radii.back()) p_big = p;
+            }
+            chk.push_back({ sized, label + ": a step comes back for every radius" });
+            if (!sized)
+                continue;
+            chk.push_back({ worst_len <= 1.0 + 1.0e-10, label + ": no step is longer than its radius (longest is " + sqp_la_num(worst_len) + " of it)" });
+            chk.push_back({ worst_rise <= 1.0e-12, label + ": the model value never gets worse as the radius grows (largest rise " + sqp_la_num(worst_rise) + ")" });
+            double dn = (p_big - newton).norm() / newton.norm();
+            chk.push_back({ (newton.norm() < 10.0) && (dn < 1.0e-8), label + ": radius 10 holds the newton step (length " + sqp_la_num(newton.norm()) + "), and that is the step (relative difference " + sqp_la_num(dn) + ")" });
+            Eigen::VectorXd down = -1.0e-3 * g / g.norm();
+            double ds = (p_small - down).norm() / down.norm();
+            chk.push_back({ ds < 1.0e-8, label + ": radius 0.001 gives a step of that length straight down the gradient (relative difference " + sqp_la_num(ds) + ")" });
+        }
+    });
+    sqp_la_report(chk, "the dogleg steps", err);
+}
+
+// the constrained trust region step stays on the working constraints (A p = 0) and inside
+// the radius.  with a radius that holds it, it is the kkt step for the same problem with the
+// constraints already met (c = 0): the trust region and kkt solves agree
+static void test_sqp_la_constrained_tr_matches_kkt()
+{
+    cout << "[sqp trust region with constraints: on the constraints, and the kkt step when it fits]" << endl;
+    string name = "selftest_sqp_la_contr";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        vector<pair<int, int>> sizes = { { 4, 1 }, { 6, 2 }, { 5, 4 } };
+        unsigned seed = 120;
+        for (auto& nm : sizes)
+        {
+            int n = nm.first, m = nm.second;
+            SqpLaRand r(seed++);
+            Eigen::MatrixXd B = r.spd(n), A = r.mat(m, n);
+            Eigen::VectorXd g = r.vec(n), c0 = Eigen::VectorXd::Zero(m);
+            RevSqpUnit u(name, n);
+            string label = to_string(n) + " dec vars, " + to_string(m) + " constraints";
+            auto kkt = u.kkt(true, B, A, c0, g);
+            Eigen::VectorXd p_big = ((*u.sqp).*sqp_private(SqpConTr()))(B, g, A, 100.0);
+            Eigen::VectorXd p_small = ((*u.sqp).*sqp_private(SqpConTr()))(B, g, A, 0.01);
+            bool sized = (p_big.size() == n) && (p_small.size() == n) && (kkt.first.size() == n);
+            chk.push_back({ sized, label + ": steps come back" });
+            if (!sized)
+                continue;
+            chk.push_back({ (A * p_big).norm() < 1.0e-8, label + ": radius 100, the step stays on the constraints (size of A p is " + sqp_la_num((A * p_big).norm()) + ")" });
+            chk.push_back({ (A * p_small).norm() < 1.0e-8, label + ": radius 0.01, the step stays on the constraints (size of A p is " + sqp_la_num((A * p_small).norm()) + ")" });
+            chk.push_back({ p_small.norm() <= 0.01 * (1.0 + 1.0e-10), label + ": radius 0.01, the step is no longer than the radius (" + sqp_la_num(p_small.norm()) + ")" });
+            double d = (p_big - kkt.first).norm() / max(kkt.first.norm(), 1.0e-12);
+            chk.push_back({ d < 1.0e-7, label + ": radius 100, the step is the kkt step with the constraints met (relative difference " + sqp_la_num(d) + ")" });
+        }
+    });
+    sqp_la_report(chk, "the constrained trust region steps", err);
+}
+
+// the predicted reduction of a step is minus the model value, -(g.p + 0.5 p.B.p), and for
+// the newton step that is 0.5 g.B^-1.g
+static void test_sqp_la_predicted_reduction()
+{
+    cout << "[sqp trust region: the predicted reduction of a step]" << endl;
+    string name = "selftest_sqp_la_pred";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 5;
+        SqpLaRand r(150);
+        Eigen::MatrixXd B = r.spd(n);
+        Eigen::VectorXd g = r.vec(n), p = r.vec(n);
+        RevSqpUnit u(name, n);
+        u.set_hessian(B);
+        double pred = ((*u.sqp).*sqp_private(SqpPredRed()))(p, g);
+        double want = -(g.dot(p) + 0.5 * p.dot(B * p));
+        chk.push_back({ abs(pred - want) < 1.0e-10 * max(1.0, abs(want)), "a made-up step: predicted reduction " + sqp_la_num(pred) + " should be " + sqp_la_num(want) });
+        Eigen::VectorXd newton = -B.ldlt().solve(g);
+        pred = ((*u.sqp).*sqp_private(SqpPredRed()))(newton, g);
+        want = 0.5 * g.dot(B.ldlt().solve(g));
+        chk.push_back({ abs(pred - want) < 1.0e-10 * max(1.0, abs(want)), "the newton step: predicted reduction " + sqp_la_num(pred) + " should be 0.5 g.B^-1.g = " + sqp_la_num(want) });
+        chk.push_back({ pred > 0.0, "the newton step is predicted to lower the objective" });
+    });
+    sqp_la_report(chk, "the predicted reductions", err);
+}
+
+// the kkt solve and the bfgs update working together, the way an sqp run chains them, on a
+// problem with a known answer: minimise 0.5 x.Q.x - b.x with two linear constraints.
+//   with the true hessian Q, one kkt step from any start lands on the answer, with its multipliers
+//   with a hessian built by bfgs from the steps taken (starting at identity), full steps get there too
+static void test_sqp_la_kkt_and_bfgs_together()
+{
+    cout << "[sqp kkt and bfgs together: a constrained quadratic with a known answer]" << endl;
+    string name = "selftest_sqp_la_chain";
+    SqpLaChecks chk;
+    string err = rev_guard(name, [&]()
+    {
+        int n = 5, m = 2;
+        SqpLaRand r(200);
+        Eigen::MatrixXd Q = r.spd(n), A = r.mat(m, n);
+        Eigen::VectorXd b = r.vec(n), d = r.vec(m);
+        // the answer: Q x - b = A^T lm, A x = d
+        Eigen::MatrixXd K = Eigen::MatrixXd::Zero(n + m, n + m);
+        K.topLeftCorner(n, n) = Q;
+        K.topRightCorner(n, m) = -A.transpose();
+        K.bottomLeftCorner(m, n) = A;
+        Eigen::VectorXd rhs(n + m);
+        rhs.head(n) = b;
+        rhs.tail(m) = d;
+        Eigen::VectorXd sol = K.fullPivLu().solve(rhs);
+        Eigen::VectorXd x_star = sol.head(n), lm_star = sol.tail(m);
+        auto grad = [&](const Eigen::VectorXd& x) { return Eigen::VectorXd(Q * x - b); };
+        auto con = [&](const Eigen::VectorXd& x) { return Eigen::VectorXd(A * x - d); };
+        RevSqpUnit u(name, n);
+        for (int null_space = 1; null_space >= 0; null_space--)
+        {
+            string how = null_space ? "null space" : "direct";
+            // the true hessian: one step
+            Eigen::VectorXd x0 = r.vec(n);
+            auto step = u.kkt(null_space == 1, Q, A, con(x0), grad(x0));
+            bool sized = (step.first.size() == n) && (step.second.size() == m);
+            double dx = sized ? (x0 + step.first - x_star).norm() / max(x_star.norm(), 1.0) : 1.0e30;
+            double dl = sized ? (step.second - lm_star).norm() / max(lm_star.norm(), 1.0) : 1.0e30;
+            chk.push_back({ dx < 1.0e-8, how + ", true hessian: one step from a made-up start lands on the answer (relative difference " + sqp_la_num(dx) + ")" });
+            chk.push_back({ dl < 1.0e-8, how + ", true hessian: the multipliers of that step are the answer's (relative difference " + sqp_la_num(dl) + ")" });
+            // a bfgs hessian, built from the steps as they are taken
+            u.set_hessian(Eigen::MatrixXd::Identity(n, n));
+            Eigen::VectorXd x = x0;
+            int n_iter = 0, max_iter = 40;
+            double dist = 1.0e30, worst_con = 0.0;
+            for (; n_iter < max_iter; n_iter++)
+            {
+                Eigen::MatrixXd B = u.get_hessian();
+                auto st = u.kkt(null_space == 1, B, A, con(x), grad(x));
+                if (st.first.size() != n)
+                    break;
+                Eigen::VectorXd x_new = x + st.first;
+                // the constraints are linear, so every full step lands on them
+                worst_con = max(worst_con, con(x_new).norm());
+                // the change in the gradient of the lagrangian is the change in the objective
+                // gradient here, because the constraint gradients do not change
+                Eigen::VectorXd s = st.first, y = grad(x_new) - grad(x);
+                x = x_new;
+                dist = (x - x_star).norm() / max(x_star.norm(), 1.0);
+                if (dist < 1.0e-8)
+                {
+                    n_iter++;
+                    break;
+                }
+                ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+            }
+            chk.push_back({ worst_con < 1.0e-8, how + ", bfgs hessian: every step lands on the constraints (worst miss " + sqp_la_num(worst_con) + ")" });
+            chk.push_back({ dist < 1.0e-8, how + ", bfgs hessian: full steps reach the answer, in " + to_string(n_iter) + " steps (relative difference " + sqp_la_num(dist) + ", limit of " + to_string(max_iter) + " steps)" });
+        }
+    });
+    sqp_la_report(chk, "the chained kkt and bfgs solves", err);
+}
+
+// a maximise run is handled as minimising minus the objective, so maximising -f has to take
+// the same path as minimising f: the gradient, the hessian update, the filter and the trust
+// region ratio all have to turn over together.  two runs from the same start and seed
+static void test_sqp_la_maximise_mirrors_minimise()
+{
+    cout << "[sqp: maximising -f takes the same path as minimising f]" << endl;
+    vector<string> pars = { "x1 none relative 8.0 0.0 10.0 pg 1.0 0.0 1", "x2 none relative 7.0 0.0 10.0 pg 1.0 0.0 1" };
+    auto f = [](double x1, double x2) { return (x1 - 3.0) * (x1 - 3.0) + 2.0 * (x2 - 4.0) * (x2 - 4.0) + 0.5 * x1 * x2; };
+    auto model_min = [f](Parameters& p, Observations& obs)
+    {
+        obs.update_rec("OBJ", f(p.get_rec("X1"), p.get_rec("X2")));
+        obs.update_rec("O2", 0.0);
+    };
+    auto model_max = [f](Parameters& p, Observations& obs)
+    {
+        obs.update_rec("OBJ", -f(p.get_rec("X1"), p.get_rec("X2")));
+        obs.update_rec("O2", 0.0);
+    };
+    for (string method : { string("LS"), string("TR") })
+    {
+        vector<string> opts_min = { "++opt_direction(min)" }, opts_max = { "++opt_direction(max)" };
+        if (method == "TR")
+        {
+            opts_min.push_back("++sqp_search_method(TR)");
+            opts_max.push_back("++sqp_search_method(TR)");
+        }
+        string label = (method == "TR") ? "trust region" : "line search";
+        RevSqpRun r_min = rev_sqp_run("selftest_sqp_la_mirror_a", pars, {}, {}, opts_min, model_min, 3);
+        RevSqpRun r_max = rev_sqp_run("selftest_sqp_la_mirror_b", pars, {}, {}, opts_max, model_max, 3);
+        CHK(r_min.ran && r_max.ran, label + ": both runs finish: '" + r_min.err + "' '" + r_max.err + "'");
+        if (!(r_min.ran && r_max.ran))
+            continue;
+        double f0 = f(8.0, 7.0), f_min = f(r_min.x_cur[0], r_min.x_cur[1]), f_max = f(r_max.x_cur[0], r_max.x_cur[1]);
+        stringstream ss;
+        ss << setprecision(8) << label << ": minimising f goes from " << f0 << " to " << f_min << ", it should go down";
+        CHK(f_min < f0, ss.str());
+        ss.str("");
+        ss << setprecision(8) << label << ": maximising -f ends at " << rev_vec(r_max.x_cur) << ", minimising f at " << rev_vec(r_min.x_cur)
+           << ", they should be the same point";
+        CHK((r_max.x_cur - r_min.x_cur).norm() < 1.0e-8, ss.str());
+        ss.str("");
+        ss << label << ": both runs end with the same hessian, diagonals " << rev_vec(r_min.hess.diagonal()) << " and " << rev_vec(r_max.hess.diagonal());
+        CHK((r_min.hess.rows() == 2) && (r_max.hess.rows() == 2) && ((r_min.hess - r_max.hess).norm() < 1.0e-8 * max(1.0, r_min.hess.norm())), ss.str());
+    }
+}
+
+// a prior information constraint with a log term on a dec var is not linear in the dec vars,
+// so its row of the constraint jacobian cannot be its factors.  pestpp-sqp has to refuse it
+// while it is starting up, naming the constraint and the dec var, not later when the
+// constraint first joins the working set.  the same constraint without the log is fine
+static void test_sqp_pi_constraint_log_term_refused_at_start()
+{
+    cout << "[sqp: a prior information constraint with a log term on a dec var is refused at the start]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ", (x1 - 3.0) * (x1 - 3.0) + (x2 - 4.0) * (x2 - 4.0));
+        obs.update_rec("O2", 0.0);
+    };
+    vector<string> pars = { "x1 log factor 1.0 0.1 10.0 pg 1.0 0.0 1", "x2 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" };
+    RevSqpRun r_log = rev_sqp_run("selftest_sqp_pilog_a", pars, { "pic 1.0 * log(x1) + 1.0 * x2 = 2.0 1.0 l_pi" }, { "l_pi" },
+        { "++opt_direction(min)" }, model, 1);
+    CHK(!r_log.ran, "the run with 'pic 1.0 * log(x1) + 1.0 * x2 <= 2' should be refused, it ran");
+    string rec_lower = pest_utils::lower_cp(r_log.rec);
+    bool named = (rec_lower.find("prior information constraint 'pic'") != string::npos) && (rec_lower.find("log term for dec var 'x1'") != string::npos);
+    CHK(named, "the rec file names the constraint (pic) and the dec var (x1) with the log term");
+    CHK(rec_lower.find("starting solve for iteration") == string::npos, "it is refused before the first iteration starts");
+    RevSqpRun r_lin = rev_sqp_run("selftest_sqp_pilog_b", pars, { "pic 1.0 * x1 + 1.0 * x2 = 2.0 1.0 l_pi" }, { "l_pi" },
+        { "++opt_direction(min)" }, model, 1);
+    CHK(r_lin.ran, "the same constraint without the log runs: " + r_lin.err);
+}
+
+// maximise against minimise, over the solver's options.  a maximise run is handled as
+// minimising minus the objective, so maximising -f and minimising f have to do the same
+// thing whichever parts of the solver are in use: same dec vars at the end, same hessian,
+// same working set.  anything that still treats the two directions differently shows up
+// as a mismatch.  f = (x1 - 3)^2 + 2 (x2 - 4)^2 + 0.5 x1 x2, lowest near (2.07, 3.74)
+struct SqpMirrorCase
+{
+    string label;
+    vector<string> opts;
+    // obs constraint o2 = 1000 (x1 + x2) / con_rhs <= 1000, that is x1 + x2 <= con_rhs.
+    // a huge con_rhs leaves it out of the way.  (sqp takes a constraint as met when it is
+    // within sqp_filter_tol, 0.001, of its limit as a fraction of the limit, so the obs is
+    // scaled this way to make that 0.1 percent of con_rhs)
+    double con_rhs = 1.0e6;
+    // a prior information constraint x1 + x2 <= pi_rhs, or none if negative
+    double pi_rhs = -1.0;
+    // the objective is a prior information equation (its factors are the coefficients)
+    bool pi_obj = false;
+    vector<double> start = { 1.0, 1.0 };
+    int niter = 3;
+};
+
+static void test_sqp_la_maximise_mirrors_minimise_grid()
+{
+    cout << "[sqp: maximising -f does what minimising f does, across the solver's options]" << endl;
+    auto f = [](double x1, double x2) { return (x1 - 3.0) * (x1 - 3.0) + 2.0 * (x2 - 4.0) * (x2 - 4.0) + 0.5 * x1 * x2; };
+    vector<SqpMirrorCase> cases;
+    auto add = [&](const string& label, const vector<string>& opts, double con_rhs, double pi_rhs, bool pi_obj, const vector<double>& start)
+    {
+        SqpMirrorCase c;
+        c.label = label;
+        c.opts = opts;
+        c.con_rhs = con_rhs;
+        c.pi_rhs = pi_rhs;
+        c.pi_obj = pi_obj;
+        c.start = start;
+        cases.push_back(c);
+    };
+    // an obs constraint that starts slack and is met on the way: both kkt solves, both searches
+    for (string solve : { "NULL", "DIRECT" })
+        for (string search : { "LINE", "TR" })
+            add("obs constraint x1 + x2 <= 4 reached on the way, solve " + solve + ", search " + search,
+                { "++sqp_solve_method(" + solve + ")", "++sqp_search_method(" + search + ")" }, 4.0, -1.0, false, { 1.0, 1.0 });
+    // an obs constraint that is on its limit at the start
+    for (string solve : { "NULL", "DIRECT" })
+        add("obs constraint x1 + x2 <= 2 on its limit at the start, solve " + solve,
+            { "++sqp_solve_method(" + solve + ")" }, 2.0, -1.0, false, { 1.0, 1.0 });
+    // a prior information constraint in the working set
+    for (string solve : { "NULL", "DIRECT" })
+        add("prior information constraint x1 + x2 <= 2 on its limit at the start, solve " + solve,
+            { "++sqp_solve_method(" + solve + ")" }, 1.0e6, 2.0, false, { 1.0, 1.0 });
+    // the hessian updates, and the reset
+    for (string hess : { "BFGS", "SR1", "STOSAG" })
+        add("no constraints, hessian update " + hess, { "++sqp_hessian_update_method(" + hess + ")" }, 1.0e6, -1.0, false, { 8.0, 7.0 });
+    add("no constraints, sqp_reset_hessian_every(2)", { "++sqp_reset_hessian_every(2)" }, 1.0e6, -1.0, false, { 8.0, 7.0 });
+    // each first-update scaling of the bfgs hessian, and 'auto' which tries them and picks
+    for (string scaling : { "yy_sy", "sy_ss", "sy_yy", "identity", "auto" })
+        add("no constraints, sqp_bfgs_initial_scaling(" + scaling + ")", { "++sqp_bfgs_initial_scaling(" + scaling + ")" }, 1.0e6, -1.0, false, { 8.0, 7.0 });
+    add("obs constraint x1 + x2 <= 4 reached on the way, sqp_bfgs_initial_scaling(auto)", { "++sqp_bfgs_initial_scaling(auto)" }, 4.0, -1.0, false, { 1.0, 1.0 });
+    // an objective given by coefficients (a prior information equation), with the obs constraint
+    add("objective from coefficients x1 + 2 x2, obs constraint x1 + x2 <= 12", {}, 12.0, -1.0, true, { 5.0, 5.0 });
+
+    int icase = 0;
+    for (auto& c : cases)
+    {
+        icase++;
+        vector<RevSqpRun> runs;
+        for (int imax = 0; imax < 2; imax++)
+        {
+            double sign = imax ? -1.0 : 1.0, con_rhs = c.con_rhs;
+            auto model = [f, sign, con_rhs](Parameters& p, Observations& obs)
+            {
+                double x1 = p.get_rec("X1"), x2 = p.get_rec("X2");
+                obs.update_rec("OBJ", sign * f(x1, x2));
+                obs.update_rec("O2", 1000.0 * (x1 + x2) / con_rhs);
+            };
+            vector<string> opts = c.opts, pi_lines, groups;
+            opts.push_back(imax ? "++opt_direction(max)" : "++opt_direction(min)");
+            if (c.pi_rhs >= 0.0)
+            {
+                stringstream ss;
+                ss << "pic 1.0 * x1 + 1.0 * x2 = " << c.pi_rhs << " 1.0 l_pi";
+                pi_lines.push_back(ss.str());
+                groups.push_back("l_pi");
+            }
+            if (c.pi_obj)
+            {
+                // minimise x1 + 2 x2, or maximise -x1 - 2 x2
+                pi_lines.push_back(imax ? "piobj -1.0 * x1 - 2.0 * x2 = 0.0 0.0 objgp" : "piobj 1.0 * x1 + 2.0 * x2 = 0.0 0.0 objgp");
+                groups.push_back("objgp");
+            }
+            stringstream p1, p2;
+            p1 << "x1 none relative " << c.start[0] << " 0.0 10.0 pg 1.0 0.0 1";
+            p2 << "x2 none relative " << c.start[1] << " 0.0 10.0 pg 1.0 0.0 1";
+            string name = "selftest_sqp_mirror_" + to_string(icase) + (imax ? "_b" : "_a");
+            runs.push_back(rev_sqp_run(name, { p1.str(), p2.str() }, pi_lines, groups, opts, model, c.niter, c.pi_obj ? "piobj" : "obj"));
+        }
+        RevSqpRun& r_min = runs[0];
+        RevSqpRun& r_max = runs[1];
+        CHK(r_min.ran && r_max.ran, c.label + ": both runs finish: '" + r_min.err + "' '" + r_max.err + "'");
+        if (!(r_min.ran && r_max.ran))
+            continue;
+        // the minimise run does its job: it moves, and stays inside the constraint
+        Eigen::VectorXd x0(2);
+        x0 << c.start[0], c.start[1];
+        double obj0 = c.pi_obj ? (x0[0] + 2.0 * x0[1]) : f(x0[0], x0[1]);
+        double obj1 = c.pi_obj ? (r_min.x_cur[0] + 2.0 * r_min.x_cur[1]) : f(r_min.x_cur[0], r_min.x_cur[1]);
+        stringstream ss;
+        ss << setprecision(8) << c.label << ": the minimise run takes the objective from " << obj0 << " to " << obj1 << " at " << rev_vec(r_min.x_cur);
+        CHK(obj1 < obj0, ss.str() + ", it should go down");
+        double con_lim = min(c.con_rhs, (c.pi_rhs >= 0.0) ? c.pi_rhs : 1.0e30);
+        ss.str("");
+        ss << setprecision(8) << c.label << ": the minimise run ends with x1 + x2 = " << r_min.x_cur.sum() << ", limit " << con_lim;
+        // the filter can take a point that is a little outside a constraint when it is better
+        // in the objective, so after 3 iterations this is "close to", not "inside": the
+        // furthest out seen here is 0.45 percent
+        CHK(r_min.x_cur.sum() <= con_lim * 1.02, ss.str() + " (should be within 2 percent)");
+        // and the maximise run mirrors it
+        ss.str("");
+        ss << setprecision(8) << c.label << ": maximising -f ends at " << rev_vec(r_max.x_cur) << ", minimising f at " << rev_vec(r_min.x_cur)
+           << ", they should be the same point";
+        CHK((r_max.x_cur - r_min.x_cur).norm() < 1.0e-8, ss.str());
+        ss.str("");
+        ss << c.label << ": both runs end with the same hessian, diagonals " << rev_vec(r_min.hess.diagonal()) << " and " << rev_vec(r_max.hess.diagonal());
+        CHK((r_min.hess.rows() == 2) && (r_max.hess.rows() == 2) && ((r_min.hess - r_max.hess).norm() < 1.0e-8 * max(1.0, r_min.hess.norm())), ss.str());
+        string ws_min, ws_max;
+        for (auto& n : r_min.cn_base) ws_min += n + " ";
+        for (auto& n : r_max.cn_base) ws_max += n + " ";
+        CHK(r_min.cn_base == r_max.cn_base, c.label + ": both runs end with the same working set for the base: '" + ws_min + "' and '" + ws_max + "'");
+        CHK(r_min.n_iter == r_max.n_iter, c.label + ": both runs do the same number of iterations: " + to_string(r_min.n_iter) + " and " + to_string(r_max.n_iter));
+    }
+}
+
+// sqp_bfgs_initial_scaling: the number the hessian is multiplied by before the first bfgs
+// update.  from an identity start the updated hessian keeps that number in any direction
+// the update cannot see (at right angles to s and to y), so it can be read straight off.
+// s = (0.1, 0.2, 0), y = (10, 2, 0): s.y = 1.4, y.y = 104, s.s = 0.05
+static void test_sqp_bfgs_initial_scaling_values()
+{
+    cout << "[sqp_bfgs_initial_scaling: the scale each choice puts on the first bfgs update]" << endl;
+    string name = "selftest_sqp_bfgsmode";
+    Eigen::VectorXd s(3), y(3);
+    s << 0.1, 0.2, 0.0;
+    y << 10.0, 2.0, 0.0;
+    double sy = s.dot(y), yy = y.squaredNorm(), ss_ = s.squaredNorm();
+    vector<pair<string, double>> modes = { { "yy_sy", yy / sy }, { "sy_ss", sy / ss_ }, { "sy_yy", sy / yy }, { "identity", 1.0 }, { "YY_SY", yy / sy } };
+    SqpLaChecks chk;
+    string default_mode;
+    string err = rev_guard(name, [&]()
+    {
+        for (auto& m : modes)
+        {
+            RevSqpUnit u(name, 3);
+            if (default_mode.empty())
+                default_mode = u.p.get_pestpp_options().get_sqp_bfgs_initial_scaling();
+            u.p.get_pestpp_options_ptr()->set_sqp_bfgs_initial_scaling(m.first);
+            bool ok = ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+            Eigen::MatrixXd B = u.get_hessian();
+            // the textbook update of scale * identity
+            Eigen::MatrixXd want = m.second * Eigen::MatrixXd::Identity(3, 3);
+            Eigen::VectorXd Bs = want * s;
+            want = want - (Bs * Bs.transpose()) / s.dot(Bs) + (y * y.transpose()) / sy;
+            chk.push_back({ ok, m.first + ": the update is made" });
+            chk.push_back({ abs(B(2, 2) - m.second) < 1.0e-10 * max(1.0, m.second), m.first + ": the direction the update cannot see has the scale " + sqp_la_num(m.second) + ", got " + sqp_la_num(B(2, 2)) });
+            chk.push_back({ (B - want).norm() < 1.0e-9 * max(1.0, want.norm()), m.first + ": the hessian is the bfgs update of that scale times identity (difference " + sqp_la_num((B - want).norm()) + ")" });
+            chk.push_back({ (B * s - y).norm() < 1.0e-9 * y.norm(), m.first + ": B s = y whatever the scale (difference " + sqp_la_num((B * s - y).norm()) + ")" });
+        }
+    });
+    sqp_la_report(chk, "the first bfgs updates", err);
+    CHK(pest_utils::upper_cp(default_mode) == "YY_SY", "the default sqp_bfgs_initial_scaling is yy_sy, got '" + default_mode + "'");
+    CHK(sy / ss_ <= yy / sy, "s.y / s.s is never bigger than y.y / s.y (cauchy-schwarz): " + sqp_la_num(sy / ss_) + " and " + sqp_la_num(yy / sy));
+}
+
+// a value that is not one of the five is refused while sqp is starting up, and 'auto' tries
+// the scalings and says which it chose.  once chosen, the run is the same as a run that was
+// given that scaling to begin with: the trial runs are only for choosing
+static void test_sqp_bfgs_initial_scaling_auto()
+{
+    cout << "[sqp_bfgs_initial_scaling: a bad value is refused, and 'auto' picks one and carries on with it]" << endl;
+    vector<string> pars = { "x1 none relative 8.0 0.0 10.0 pg 1.0 0.0 1", "x2 none relative 7.0 0.0 10.0 pg 1.0 0.0 1" };
+    auto f = [](double x1, double x2) { return (x1 - 3.0) * (x1 - 3.0) + 2.0 * (x2 - 4.0) * (x2 - 4.0) + 0.5 * x1 * x2; };
+    auto model = [f](Parameters& p, Observations& obs)
+    {
+        obs.update_rec("OBJ", f(p.get_rec("X1"), p.get_rec("X2")));
+        obs.update_rec("O2", 0.0);
+    };
+    RevSqpRun r_bad = rev_sqp_run("selftest_sqp_bfgsauto_a", pars, {}, {}, { "++sqp_bfgs_initial_scaling(bogus)" }, model, 1);
+    CHK(!r_bad.ran, "sqp_bfgs_initial_scaling(bogus) is refused");
+    string rec_bad = pest_utils::lower_cp(r_bad.rec);
+    CHK((rec_bad.find("sqp_bfgs_initial_scaling") != string::npos) && (rec_bad.find("bogus") != string::npos) &&
+        (rec_bad.find("starting solve for iteration") == string::npos),
+        "the rec file names the option and the bad value, and no iteration started");
+
+    int niter = 4;
+    RevSqpRun r_auto = rev_sqp_run("selftest_sqp_bfgsauto_b", pars, {}, {}, { "++sqp_bfgs_initial_scaling(auto)" }, model, niter);
+    CHK(r_auto.ran, "the run with sqp_bfgs_initial_scaling(auto) finishes: " + r_auto.err);
+    if (!r_auto.ran)
+        return;
+    string rec = pest_utils::lower_cp(r_auto.rec);
+    string tag = "bfgs initial scaling chosen: ";
+    size_t pos = rec.find(tag);
+    CHK(pos != string::npos, "the rec file says which scaling was chosen");
+    if (pos == string::npos)
+        return;
+    string picked;
+    for (size_t i = pos + tag.size(); (i < rec.size()) && (isalnum((unsigned char)rec[i]) || (rec[i] == '_')); i++)
+        picked += rec[i];
+    set<string> known = { "yy_sy", "sy_ss", "sy_yy", "identity" };
+    CHK(known.find(picked) != known.end(), "the chosen scaling is one of the four: '" + picked + "'");
+    int n_listed = 0;
+    size_t tbl = rec.find("bfgs initial scaling trials");
+    if (tbl != string::npos)
+        for (auto& k : known)
+            if (rec.find("\n   " + k, tbl) != string::npos)
+                n_listed++;
+    CHK(n_listed == 4, "the rec file lists a trial result for each of the four scalings, found " + to_string(n_listed));
+    CHK(rec.find(tag, pos + 1) == string::npos, "the scalings are tried once in this run (only the first update scales)");
+    double f0 = f(8.0, 7.0), f1 = f(r_auto.x_cur[0], r_auto.x_cur[1]);
+    stringstream ss;
+    ss << setprecision(8) << "the auto run takes the objective from " << f0 << " to " << f1;
+    CHK(f1 < f0, ss.str());
+    if (known.find(picked) == known.end())
+        return;
+    RevSqpRun r_fix = rev_sqp_run("selftest_sqp_bfgsauto_c", pars, {}, {}, { "++sqp_bfgs_initial_scaling(" + picked + ")" }, model, niter);
+    CHK(r_fix.ran, "the run with sqp_bfgs_initial_scaling(" + picked + ") finishes: " + r_fix.err);
+    if (!r_fix.ran)
+        return;
+    ss.str("");
+    ss << setprecision(8) << "auto chose " << picked << " and ends at " << rev_vec(r_auto.x_cur) << "; a run given " << picked
+       << " from the start ends at " << rev_vec(r_fix.x_cur) << ", they should be the same point";
+    CHK((r_auto.x_cur - r_fix.x_cur).norm() < 1.0e-8, ss.str());
+    CHK((r_auto.hess - r_fix.hess).norm() < 1.0e-8 * max(1.0, r_fix.hess.norm()),
+        "and with the same hessian, diagonals " + rev_vec(r_auto.hess.diagonal()) + " and " + rev_vec(r_fix.hess.diagonal()));
+}
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -15825,6 +16600,20 @@ int main()
     run_test(test_rev_sqp_reset_hessian_every, "test_rev_sqp_reset_hessian_every");
     run_test(test_rev_sqp_filter_negative_objective, "test_rev_sqp_filter_negative_objective");
     run_test(test_rev_sqp_pi_constraint_in_working_set, "test_rev_sqp_pi_constraint_in_working_set");
+    run_test(test_sqp_la_kkt_matches_dense, "test_sqp_la_kkt_matches_dense");
+    run_test(test_sqp_la_kkt_scaling_and_unconstrained, "test_sqp_la_kkt_scaling_and_unconstrained");
+    run_test(test_sqp_la_kkt_repeated_constraint, "test_sqp_la_kkt_repeated_constraint");
+    run_test(test_sqp_la_multiplier_sign, "test_sqp_la_multiplier_sign");
+    run_test(test_sqp_la_bfgs_properties, "test_sqp_la_bfgs_properties");
+    run_test(test_sqp_la_dogleg_properties, "test_sqp_la_dogleg_properties");
+    run_test(test_sqp_la_constrained_tr_matches_kkt, "test_sqp_la_constrained_tr_matches_kkt");
+    run_test(test_sqp_la_predicted_reduction, "test_sqp_la_predicted_reduction");
+    run_test(test_sqp_la_kkt_and_bfgs_together, "test_sqp_la_kkt_and_bfgs_together");
+    run_test(test_sqp_la_maximise_mirrors_minimise, "test_sqp_la_maximise_mirrors_minimise");
+    run_test(test_sqp_la_maximise_mirrors_minimise_grid, "test_sqp_la_maximise_mirrors_minimise_grid");
+    run_test(test_sqp_pi_constraint_log_term_refused_at_start, "test_sqp_pi_constraint_log_term_refused_at_start");
+    run_test(test_sqp_bfgs_initial_scaling_values, "test_sqp_bfgs_initial_scaling_values");
+    run_test(test_sqp_bfgs_initial_scaling_auto, "test_sqp_bfgs_initial_scaling_auto");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;

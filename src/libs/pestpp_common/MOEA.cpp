@@ -3994,7 +3994,7 @@ void MOEA::initialize_finish()
 		ofstream& f_rec = file_manager.rec_ofstream();
 
 		pair<Parameters, Observations> po_pair = get_optimal_solution(dp, op, opt_member);
-		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ");
+		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ", opt_member);
 	}
 
 	constraints.mou_report(0,dp, op, obs_obj_names,pi_obj_names);
@@ -4672,7 +4672,7 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
 		    file_manager.rec_ofstream() << csum;
 		    string opt_member;
 			pair<Parameters,Observations> po = get_optimal_solution(dp, op, opt_member);
-			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)");
+			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)", opt_member);
 			ObservationEnsemble new_op_shifted = get_chance_shifted_op(ctx.new_dp, ctx.new_op,opt_member);
 			save_populations(ctx.new_dp, new_op_shifted,"chance");
 			ctx.new_op = new_op_shifted;
