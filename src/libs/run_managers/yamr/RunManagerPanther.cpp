@@ -611,7 +611,8 @@ void RunManagerPanther::initialize(const Parameters &model_pars, const Observati
  */
 void RunManagerPanther::initialize_restart(const std::string &_filename)
 {
-	file_stor.init_restart(_filename);
+	// the base class also opens the failed runs file (and the all runs file)
+	RunManagerAbstract::initialize_restart(_filename);
 	free_memory();
 	vector<int> waiting_run_id_vec = get_outstanding_run_ids();
 	for (int &id : waiting_run_id_vec)
@@ -2485,7 +2486,8 @@ void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = fals
 	}
 	else if ( (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
-		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED)
+		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED
+		|| net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
 			&& net_pack.get_group_id() != cur_group_id)
 	{
 		// this is an old run that did not finish on time

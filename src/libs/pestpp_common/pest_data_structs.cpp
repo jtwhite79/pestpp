@@ -3190,6 +3190,9 @@ double draw_standard_normal(std::mt19937& rand_gen)
 	double scale = 1.0 / (rand_gen.max() - rand_gen.min() + 1.0);
 	double v1 = (rand_gen() - rand_gen.min()) * scale;
 	double v2 = (rand_gen() - rand_gen.min()) * scale;
+	// log(0) is -inf: on a zero draw (1 in 2^32) take the next one
+	while (v1 <= 0.0)
+		v1 = (rand_gen() - rand_gen.min()) * scale;
 	
 	double r = sqrt(-2.0 * log(v1));
 	return r * sin(2.0 * pi * v2);

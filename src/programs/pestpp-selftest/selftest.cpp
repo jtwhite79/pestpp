@@ -54,6 +54,7 @@
 #include "Regularization.h"
 #include "GLM.h"
 #include "QSqrtMatrix.h"
+#include "linear_analysis.h"
 #include "eigen_tools.h"
 #include "system_variables.h"
 #ifndef _WIN32
@@ -10315,6 +10316,1106 @@ static void test_opt_hotstart_stack_runs()
         " (sequential_lp.cpp:1278, 1303)");
 }
 
+// ---- linear algebra problems from the code review -------------------------------------
+
+static Eigen::SparseMatrix<double> rev_sparse(const Eigen::MatrixXd& d)
+{
+    Eigen::SparseMatrix<double> s = d.sparseView();
+    return s;
+}
+
+// maxsing is the number of singular values to keep.  the dense solve of SVD_EIGEN and
+// SVD_REDSVD (the one the ensemble solves use) keeps maxsing + 1
+static void test_rev_svd_maxsing()
+{
+    cout << "[maxsing is the number of singular values the dense svd keeps]" << endl;
+    Eigen::MatrixXd A0 = Eigen::MatrixXd::Zero(3, 3);
+    A0(0, 0) = 3.0; A0(1, 1) = 2.0; A0(2, 2) = 1.0;
+    // the sparse solve of the same class, as the reference: it keeps maxsing values
+    {
+        SVD_EIGEN svd(1, 1.0e-10);
+        Eigen::SparseMatrix<double> As = rev_sparse(A0), U, Vt;
+        Eigen::VectorXd s, s_trunc;
+        svd.solve_ip(As, s, U, Vt, s_trunc);
+        CHK(s.size() == 1, "SVD_EIGEN sparse solve with maxsing 1 keeps 1 singular value, got " + to_string(s.size()));
+    }
+    for (int maxsing : { 1, 2 })
+    {
+        try
+        {
+            SVD_EIGEN svd;
+            Eigen::MatrixXd A = A0, s, U, V;
+            svd.solve_ip(A, s, U, V, 1.0e-10, (double)maxsing);
+            CHK(s.size() == maxsing, "SVD_EIGEN dense solve of diag(3,2,1) with maxsing " + to_string(maxsing)
+                + " should keep " + to_string(maxsing) + " singular values, got " + to_string(s.size()) + " (SVDPackage.cpp:262)");
+        }
+        catch (exception& e)
+        {
+            CHK(false, string("SVD_EIGEN dense solve threw: ") + e.what());
+        }
+        try
+        {
+            SVD_REDSVD svd;
+            Eigen::MatrixXd A = A0, s, U, V;
+            svd.solve_ip(A, s, U, V, 1.0e-10, maxsing);
+            CHK(s.size() == maxsing, "SVD_REDSVD dense solve of diag(3,2,1) with maxsing " + to_string(maxsing)
+                + " should keep " + to_string(maxsing) + " singular values, got " + to_string(s.size()) + " (SVDPackage.cpp:122)");
+        }
+        catch (exception& e)
+        {
+            CHK(false, string("SVD_REDSVD dense solve threw: ") + e.what());
+        }
+    }
+}
+
+// a 2 x 2 matrix file with its own names (a1, a2)
+static void rev_write_mat(const string& fname, double v11, double v12, double v22)
+{
+    ofstream f(fname);
+    f << "2 2 1" << endl
+      << v11 << " " << v12 << endl
+      << v12 << " " << v22 << endl
+      << "* row and column names" << endl
+      << "a1" << endl << "a2" << endl;
+}
+
+// the covariance_matrix block of a .unc file, as documented in the users manual (figure B.3)
+static void test_rev_unc_cov_block()
+{
+    cout << "[the covariance_matrix block of a .unc file]" << endl;
+    string unc = "selftest_rev_unc.unc", mat = "selftest_rev_unc_c.mat", lst = "selftest_rev_unc_list.dat";
+    rev_write_mat(mat, 4.0, 1.0, 9.0);
+    {
+        ofstream f(lst);
+        f << "p1" << endl << "p2" << endl;
+    }
+    // file, variance_multiplier, parameter_list_file - the order the manual shows
+    {
+        ofstream f(unc);
+        f << "START COVARIANCE_MATRIX" << endl
+          << "file " << mat << endl
+          << "variance_multiplier 1.0" << endl
+          << "parameter_list_file " << lst << endl
+          << "END COVARIANCE_MATRIX" << endl;
+    }
+    try
+    {
+        Covariance cov;
+        vector<string> ordered;
+        cov.from_uncertainty_file(unc, ordered);
+        vector<string> rn = cov.get_row_names();
+        string got;
+        for (auto& n : rn) got += n + " ";
+        CHK((rn.size() == 2) && (rn[0] == "P1") && (rn[1] == "P2"),
+            "file + parameter_list_file: names should be P1 P2 from the list file, got " + got + "(covariance.cpp:1669)");
+        Eigen::MatrixXd d = cov.e_ptr()->toDense();
+        CHK((d.rows() == 2) && (abs(d(0, 0) - 4.0) < 1.0e-10) && (abs(d(0, 1) - 1.0) < 1.0e-10) && (abs(d(1, 1) - 9.0) < 1.0e-10),
+            "file + parameter_list_file: values are the ones in the matrix file");
+    }
+    catch (exception& e)
+    {
+        CHK(false, string("file + parameter_list_file should load with names P1 P2, but it threw: ") + e.what() + " (covariance.cpp:1669)");
+    }
+    // the same block with parameter_list_file listed first
+    {
+        ofstream f(unc);
+        f << "START COVARIANCE_MATRIX" << endl
+          << "parameter_list_file " << lst << endl
+          << "file " << mat << endl
+          << "END COVARIANCE_MATRIX" << endl;
+    }
+    try
+    {
+        Covariance cov;
+        vector<string> ordered;
+        cov.from_uncertainty_file(unc, ordered);
+        vector<string> rn = cov.get_row_names();
+        string got;
+        for (auto& n : rn) got += n + " ";
+        CHK((rn.size() == 2) && (rn[0] == "P1") && (rn[1] == "P2"),
+            "parameter_list_file + file: names should be P1 P2 from the list file, got " + got + "(covariance.cpp:1669)");
+    }
+    catch (exception& e)
+    {
+        CHK(false, string("parameter_list_file + file should load with names P1 P2, but it threw: ") + e.what());
+    }
+    // a matrix file whose name has 'end' in it
+    string trend = "selftest_rev_unc_trend.mat";
+    rev_write_mat(trend, 4.0, 1.0, 9.0);
+    {
+        ofstream f(unc);
+        f << "START COVARIANCE_MATRIX" << endl
+          << "file " << trend << endl
+          << "END COVARIANCE_MATRIX" << endl;
+    }
+    try
+    {
+        Covariance cov;
+        vector<string> ordered;
+        cov.from_uncertainty_file(unc, ordered);
+        vector<string> rn = cov.get_row_names();
+        CHK((rn.size() == 2) && (rn[0] == "A1") && (rn[1] == "A2"),
+            "a matrix file named ..trend.mat loads its 2 names, got " + to_string(rn.size()));
+    }
+    catch (exception& e)
+    {
+        CHK(false, string("a matrix file named ") + trend + " should load, but it threw: " + e.what() + " (covariance.cpp:1662)");
+    }
+    // a keyword that is not one of the five is reported as not recognized
+    {
+        ofstream f(unc);
+        f << "START COVARIANCE_MATRIX" << endl
+          << "file " << mat << endl
+          << "bogus_keyword 1.0" << endl
+          << "END COVARIANCE_MATRIX" << endl;
+    }
+    try
+    {
+        Covariance cov;
+        vector<string> ordered;
+        cov.from_uncertainty_file(unc, ordered);
+        CHK(false, "an unknown keyword in the block should be an error, but the file loaded");
+    }
+    catch (exception& e)
+    {
+        string msg = e.what();
+        CHK(msg.find("unrecognized token") != string::npos,
+            "an unknown keyword should be reported as an unrecognized token, got: " + msg + " (covariance.cpp:1677)");
+    }
+    kt_cleanup_prefix("selftest_rev_unc");
+}
+
+// the prior variance of a prediction is y^T C y with C in the order of the jacobian
+// columns.  a parcov file lists its pars in any order, and Constraints::update_chance_offsets
+// (constraints.cpp:1095-1102) hands the parcov from try_from() straight to LinearAnalysis
+// with a jacobian in control file order.  this does the same calls
+static void test_rev_prior_pred_var_order()
+{
+    cout << "[prior prediction variance with a parcov in a different order to the jacobian]" << endl;
+    string name = "selftest_rev_lapv";
+    // var(p1) = 1, var(p2) = 100, listed p2 first
+    {
+        ofstream f(name + ".cov");
+        f << "2 2 1" << endl
+          << "100.0 0.0" << endl
+          << "0.0 1.0" << endl
+          << "* row and column names" << endl
+          << "p2" << endl << "p1" << endl;
+    }
+    kt_write_pst(name, { "p1 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1",
+                         "p2 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 0.0 og" }, { "og" }, {}, { "++parcov(" + name + ".cov)" });
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    double var = -999.0;
+    string err, order;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        fm.open_default_files(false);
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", fm.rec_ofstream());
+        }
+        // as constraints.cpp:641-649
+        Covariance parcov;
+        parcov.try_from(p, fm);
+        for (auto& n : parcov.get_row_names()) order += n + " ";
+        // as constraints.cpp:1086-1102: the jacobian in control file order, o1 = p1
+        vector<string> rows = { "O1" }, cols = p.get_ctl_ordered_adj_par_names();
+        Eigen::MatrixXd jd(1, 2);
+        jd << 1.0, 0.0;
+        Mat jco(rows, cols, rev_sparse(jd));
+        std::mt19937 rgen(1);
+        LinearAnalysis la(jco, p, fm, pfm, parcov, &rgen);
+        la.set_parcov(parcov);
+        la.set_predictions(rows);
+        map<string, double> pv = la.prior_prediction_variance();
+        var = pv["O1"];
+    }
+    catch (exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    CHK(err.empty(), "the prior prediction variance calc ran, error: " + err);
+    CHK(abs(var - 1.0) < 1.0e-8, "prediction o1 = p1 with var(p1) = 1 and var(p2) = 100 has a prior variance of 1, got "
+        + to_string(var) + " with the parcov from try_from() in the order " + order + "(linear_analysis.cpp:947)");
+    kt_cleanup_prefix(name);
+}
+
+// a zero weight obs has no information, whatever its standard_deviation is.  the weight
+// branch gives it a variance of 1e60, the standard_deviation branch gives it std^2, and
+// glm fosm (linear_analysis.cpp:215-228) passes the standard_deviation map
+static void test_rev_obscov_zero_weight_std()
+{
+    cout << "[a zero weight obs with a standard_deviation in the obs noise covariance]" << endl;
+    string name = "selftest_rev_ocov";
+    kt_write_pst(name, { "p1 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1",
+                         "p2 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og", "o2 1.0 0.0 og" }, { "og" }, {});
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    double v_std = -999.0, v_nostd = -999.0, post_p2 = -999.0;
+    string err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        fm.open_default_files(false);
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", fm.rec_ofstream());
+        }
+        vector<string> onames = { "O1", "O2" }, pnames = { "P1", "P2" };
+        map<string, double> no_std, obs_std;
+        obs_std["O2"] = 0.1;
+        Covariance oc_nostd, oc;
+        oc_nostd.from_observation_weights(fm.rec_ofstream(), onames, p.get_ctl_observation_info(), vector<string>(),
+            p.get_prior_info_ptr(), no_std);
+        oc.from_observation_weights(fm.rec_ofstream(), onames, p.get_ctl_observation_info(), vector<string>(),
+            p.get_prior_info_ptr(), obs_std);
+        v_nostd = oc_nostd.e_ptr()->toDense()(1, 1);
+        v_std = oc.e_ptr()->toDense()(1, 1);
+        // what it does to fosm: o1 = p1, o2 = p2, unit prior.  o2 has weight zero, so p2 is
+        // not conditioned and keeps its prior variance of 1
+        Mat jco(onames, pnames, rev_sparse(Eigen::MatrixXd::Identity(2, 2)));
+        Covariance parcov(pnames, rev_sparse(Eigen::MatrixXd::Identity(2, 2)));
+        std::mt19937 rgen(1);
+        LinearAnalysis la(jco, p, fm, pfm, parcov, &rgen);
+        la.set_obscov(oc);
+        Mat* post = la.posterior_parameter_ptr();
+        post_p2 = post->e_ptr()->toDense()(1, 1);
+    }
+    catch (exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    CHK(err.empty(), "the obs covariance and fosm calcs ran, error: " + err);
+    stringstream ss;
+    ss << "weight zero obs o2: variance without a standard_deviation is " << v_nostd << " (the reference), with standard_deviation 0.1 it should be the same, got "
+       << v_std << " (covariance.cpp:1933)";
+    CHK(v_nostd >= 1.0e+50, "a zero weight obs without a standard_deviation has the 'no information' variance");
+    CHK(v_std >= 1.0e+50, ss.str());
+    ss.str("");
+    ss << "posterior variance of p2, seen only by zero weight obs o2 (std 0.1), should stay at the prior 1, got " << post_p2;
+    CHK(abs(post_p2 - 1.0) < 1.0e-6, ss.str());
+    kt_cleanup_prefix(name);
+}
+
+// to_uncertainty_file then from_uncertainty_file should give the same covariance back
+static void test_rev_to_unc_roundtrip()
+{
+    cout << "[a covariance written with to_uncertainty_file reads back the same]" << endl;
+    string unc = "selftest_rev_tounc.unc";
+    vector<string> names = { "P1", "P2" };
+    // diagonal: variances 4 and 9
+    {
+        Eigen::MatrixXd d = Eigen::MatrixXd::Zero(2, 2);
+        d(0, 0) = 4.0; d(1, 1) = 9.0;
+        Covariance c(names, rev_sparse(d), Mat::MatType::DIAGONAL);
+        try
+        {
+            c.to_uncertainty_file(unc);
+            Covariance back;
+            vector<string> ordered;
+            back.from_uncertainty_file(unc, ordered);
+            Eigen::MatrixXd b = back.e_ptr()->toDense();
+            stringstream ss;
+            ss << "diagonal variances 4 and 9 should read back as 4 and 9, got ";
+            if (b.rows() == 2) ss << b(0, 0) << " and " << b(1, 1);
+            else ss << b.rows() << " rows";
+            ss << " (covariance.cpp:2049)";
+            CHK((b.rows() == 2) && (abs(b(0, 0) - 4.0) < 1.0e-8) && (abs(b(1, 1) - 9.0) < 1.0e-8), ss.str());
+        }
+        catch (exception& e)
+        {
+            CHK(false, string("diagonal round trip threw: ") + e.what());
+        }
+    }
+    // full matrix.  to_uncertainty_file writes the matrix to emu_cov.mat in the current dir
+    {
+        Eigen::MatrixXd d(2, 2);
+        d << 4.0, 1.0, 1.0, 9.0;
+        Covariance c(names, rev_sparse(d), Mat::MatType::SPARSE);
+        try
+        {
+            c.to_uncertainty_file(unc);
+            Covariance back;
+            vector<string> ordered;
+            back.from_uncertainty_file(unc, ordered);
+            Eigen::MatrixXd b = back.e_ptr()->toDense();
+            CHK((b.rows() == 2) && ((b - d).cwiseAbs().maxCoeff() < 1.0e-8), "the full matrix [[4,1],[1,9]] reads back the same");
+        }
+        catch (exception& e)
+        {
+            CHK(false, string("the full matrix [[4,1],[1,9]] should read back, but it threw: ") + e.what() + " (covariance.cpp:2056)");
+        }
+        remove("emu_cov.mat");
+    }
+    kt_cleanup_prefix("selftest_rev_tounc");
+}
+
+// a matrix written with to_ascii and read with from_ascii is the same matrix
+static void test_rev_mat_ascii_roundtrip()
+{
+    cout << "[a matrix written with to_ascii reads back the same]" << endl;
+    string fname = "selftest_rev_ascii.mat";
+    vector<string> names = { "P1", "P2" };
+    Eigen::MatrixXd d(2, 2);
+    d << 1.23456789, 1.23456780, 1.23456780, 1.23456789;
+    try
+    {
+        Covariance c(names, rev_sparse(d));
+        c.to_ascii(fname);
+        Mat back;
+        back.from_ascii(fname);
+        Eigen::MatrixXd b = back.e_ptr()->toDense();
+        stringstream ss;
+        ss.precision(12);
+        double diff = (b.rows() == 2) ? (b - d).cwiseAbs().maxCoeff() : -1.0;
+        double det = (b.rows() == 2) ? b.determinant() : 0.0;
+        ss << "largest difference after the round trip should be < 1e-12, got " << diff << " (covariance.cpp:455)";
+        CHK((b.rows() == 2) && (diff < 1.0e-12), ss.str());
+        ss.str("");
+        ss << "determinant should still be " << d.determinant() << ", got " << det;
+        CHK((b.rows() == 2) && (abs(det - d.determinant()) < 1.0e-12), ss.str());
+    }
+    catch (exception& e)
+    {
+        CHK(false, string("ascii round trip threw: ") + e.what());
+    }
+    remove(fname.c_str());
+}
+
+// ---- review checks: run managers, template files and instruction files ----
+
+// read one observation from a one-line model output file with a one-line instruction file.
+// false (with the message in err) if the read threw
+static bool rev_rm_ins_read(const string& tag, const string& pif_marker, const string& ins_line, const string& out_line,
+    const string& oname, double& v, string& err)
+{
+    const string ins_name = "selftest_rev_rm_" + tag + ".ins", out_name = "selftest_rev_rm_" + tag + ".out";
+    { ofstream f(ins_name); f << "pif " << pif_marker << endl << ins_line << endl; }
+    { ofstream f(out_name); f << out_line << endl; }
+    bool ok = true;
+    try
+    {
+        InstructionFile ins(ins_name);
+        v = ins.read_output_file(out_name).get_rec(oname);
+    }
+    catch (const exception& e) { ok = false; err = e.what(); }
+    catch (...) { ok = false; err = "something that is not a std::exception"; }
+    remove(ins_name.c_str());
+    remove(out_name.c_str());
+    return ok;
+}
+
+// after a fixed observation the cursor sits at the end of the columns that were read, and
+// whatever comes next on the instruction line works to the right of there (manual line 1061:
+// observations are read left to right, no backward movement; line 1063: a fixed observation
+// is the number between columns n1 and n2; line 1117: its place on the line is set by the
+// column numbers alone).  the code moves the cursor to the first place the same text shows
+// up on the line instead (model_interface.cpp:1998), so with a repeated value it lands too
+// far left
+static void test_rev_rm_fixed_cursor()
+{
+    cout << "[instruction file: after a fixed observation the cursor is at the end of its columns]" << endl;
+    double v = -999.0;
+    string err;
+    bool ok = rev_rm_ins_read("fixcur1", "~", "l1 [o1]6:9 !o2!", "0.00 0.00 5.00", "O2", v, err);
+    CHK(ok, "'l1 [o1]6:9 !o2!' on '0.00 0.00 5.00' should read, it threw: " + err);
+    if (ok)
+        CHK(v == 5.0, "'l1 [o1]6:9 !o2!' on '0.00 0.00 5.00': o2 is the number after column 9, 5.00, got " + to_string(v) +
+            " (model_interface.cpp:1998)");
+    v = -999.0;
+    err = "";
+    ok = rev_rm_ins_read("fixcur2", "~", "l1 [o1]6:9 ~X~ !o2!", "1.00X1.00X 7.00 X 9.00", "O2", v, err);
+    CHK(ok, "'l1 [o1]6:9 ~X~ !o2!' on '1.00X1.00X 7.00 X 9.00' should read 7.00 (the X after column 9 is the one in column 10), it threw: " +
+        err + " (model_interface.cpp:1998)");
+    if (ok)
+        CHK(v == 7.0, "'l1 [o1]6:9 ~X~ !o2!' on '1.00X1.00X 7.00 X 9.00': o2 is 7.00, got " + to_string(v) + " (model_interface.cpp:1998)");
+}
+
+// the same for a semi-fixed observation: the cursor ends up at the end of the number that was
+// read (manual line 1130), not at the first place the same text shows up (model_interface.cpp:2041)
+static void test_rev_rm_semi_cursor()
+{
+    cout << "[instruction file: after a semi-fixed observation the cursor is at the end of the number read]" << endl;
+    double v = -999.0;
+    string err;
+    bool ok = rev_rm_ins_read("semicur", "~", "l1 (o1)6:9 !o2!", "0.00 0.00 5.00", "O2", v, err);
+    CHK(ok, "'l1 (o1)6:9 !o2!' on '0.00 0.00 5.00' should read, it threw: " + err);
+    if (ok)
+        CHK(v == 5.0, "'l1 (o1)6:9 !o2!' on '0.00 0.00 5.00': o2 is the number after the one in columns 6 to 9, 5.00, got " +
+            to_string(v) + " (model_interface.cpp:2041)");
+}
+
+// a semi-fixed observation is the whole number that has a character between the two columns:
+// from the first non-blank at or after n1 the number runs out to the nearest whitespace or
+// comma on EITHER side, and it can be wider than the columns (manual line 1120; line 1124:
+// "at least part of the number" has to fall between the columns).  the code only reads to the
+// right of that character (model_interface.cpp:2029), so a number that starts left of n1
+// loses its front, and it does not stop at a comma (model_interface.cpp:2035)
+static void test_rev_rm_semi_whole_number()
+{
+    cout << "[instruction file: a semi-fixed observation reads the whole number, out to whitespace or comma on both sides]" << endl;
+    double v = -999.0;
+    string err;
+    bool ok = rev_rm_ins_read("semiwhole1", "~", "l1 (o1)5:6", "  123.456  ", "O1", v, err);
+    CHK(ok, "'l1 (o1)5:6' on '  123.456  ' should read, it threw: " + err);
+    if (ok)
+        CHK(v == 123.456, "'l1 (o1)5:6' on '  123.456  ': the number with characters in columns 5 to 6 is 123.456, got " +
+            to_string(v) + " (model_interface.cpp:2029)");
+    v = -999.0;
+    err = "";
+    ok = rev_rm_ins_read("semiwhole2", "~", "l1 (o1)5:9", "1.0,2.5,3.0", "O1", v, err);
+    CHK(ok, "'l1 (o1)5:9' on '1.0,2.5,3.0' should read 2.5, the number between the commas either side of column 5, it threw: " +
+        err + " (model_interface.cpp:2035)");
+    if (ok)
+        CHK(v == 2.5, "'l1 (o1)5:9' on '1.0,2.5,3.0': the number is 2.5, got " + to_string(v) + " (model_interface.cpp:2035)");
+}
+
+// a non-fixed observation ends at whitespace, a comma, the end of the line "or the first
+// character of a secondary marker which follows" it on the instruction line (manual line
+// 1137).  this is the manual's own example (lines 1222 to 1230): the % after the number is
+// given as a secondary marker so it is kept out of the number.  the code only ends the number
+// at a delimiter (model_interface.cpp:2067), so it tries to read '21.345634%'
+static void test_rev_rm_free_ends_at_marker()
+{
+    cout << "[instruction file: a non-fixed observation ends at the secondary marker that follows it]" << endl;
+    double v = -999.0;
+    string err;
+    bool ok = rev_rm_ins_read("freemark", "*", "l1 *=* !sws! *%*", "SOIL WATER CONTENT (NO CORRECTION)=21.345634%", "SWS", v, err);
+    CHK(ok, "'l1 *=* !sws! *%*' on 'SOIL WATER CONTENT (NO CORRECTION)=21.345634%' should read 21.345634, it threw: " + err +
+        " (model_interface.cpp:2067)");
+    if (ok)
+        CHK(v == 21.345634, "'l1 *=* !sws! *%*' should read 21.345634, got " + to_string(v) + " (model_interface.cpp:2067)");
+}
+
+// the tab instruction tn puts the cursor on column n of the line (manual lines 1049 to
+// 1058).  this is the manual's example line, where the colon after TIME(3) is in column 60,
+// so 't60 %=% !a3!' reads the last number.  the code has no tab instruction
+// (model_interface.cpp:1508 and 1663)
+static void test_rev_rm_tab_instruction()
+{
+    cout << "[instruction file: the tab instruction tn moves the cursor to column n]" << endl;
+    const string line = "TIME(1): A = 1.34564E-04, TIME(2): A = 1.45654E-04, TIME(3): A = 1.54982E-04";
+    CHK(line.size() >= 60 && line[59] == ':', "the manual's example line has the colon after TIME(3) in column 60");
+    double v = -999.0;
+    string err;
+    bool ok = rev_rm_ins_read("tab", "%", "l1 t60 %=% !a3!", line, "A3", v, err);
+    CHK(ok, "'l1 t60 %=% !a3!' should read 1.54982E-04, it threw: " + err + " (model_interface.cpp:1663)");
+    if (ok)
+        CHK(v == 1.54982E-04, "'l1 t60 %=% !a3!' should read 1.54982E-04, got " + to_string(v));
+}
+
+// a parameter value that does not fit its space is written with as many significant figures
+// as fit (manual line 703), or it is an error - never a different number.  when squeezing,
+// the code drops the second to last character if it is a 0, taking it for the leading zero of
+// a 2 digit exponent (model_interface.cpp:1151).  9.96e99 rounds to 1.0e+100, where that 0 is
+// a digit of the exponent, so a 7 wide space gets 1.0e+10
+static void test_rev_rm_tpl_squeeze_exponent()
+{
+    cout << "[template file: squeezing a number into a narrow space never changes its exponent]" << endl;
+    const string tpl = "selftest_rev_rm_squeeze.tpl", inp = "selftest_rev_rm_squeeze.in";
+    for (double val : { 9.96e98, 9.96e99 })
+    {
+        { ofstream f(tpl); f << "ptf ~" << endl << "~p1   ~" << endl; }
+        remove(inp.c_str());
+        stringstream sv;
+        sv << val;
+        bool threw = false;
+        string written, err;
+        try
+        {
+            TemplateFile tf(tpl);
+            Parameters pars;
+            pars.insert("P1", val);
+            tf.write_input_file(inp, pars);
+            ifstream f(inp);
+            getline(f, written);
+        }
+        catch (const exception& e) { threw = true; err = e.what(); }
+        catch (...) { threw = true; err = "something that is not a std::exception"; }
+        if (threw)
+        {
+            CHK(true, "refusing a value that does not fit is fine");
+            continue;
+        }
+        double got = 0.0;
+        bool parsed = true;
+        try { got = stod(written); }
+        catch (...) { parsed = false; }
+        CHK(parsed && (abs(got - val) <= 0.1 * val), sv.str() + " written to a 7 wide space should be refused or come out within 10% of " +
+            sv.str() + ", the model input file has '" + written + "' (model_interface.cpp:1151)");
+    }
+    remove(tpl.c_str());
+    remove(inp.c_str());
+}
+
+// a run that fails for good goes in the failed run file once (RunManagerAbstract.cpp:585:
+// "if this run just crossed the failure threshold").  the test is status <= -max_run_fail
+// (RunManagerAbstract.cpp:586, 395), which stays true on every later call, so the same run
+// is added again each time
+static void test_rev_rm_failed_run_stored_once()
+{
+    cout << "[run manager: a run that failed for good is in the failed run file once]" << endl;
+    const string stor = "selftest_rev_rm_fail1.rns", rnf = "selftest_rev_rm_fail1.rnf";
+    remove(stor.c_str());
+    remove(rnf.c_str());
+    try
+    {
+        RunManagerSerial rm(vector<string>(), vector<string>(), vector<string>(), vector<string>(), vector<string>(),
+            stor, filesystem::current_path().string(), 3, false, "", 1, false, false);
+        vector<string> par_names{ "P1" }, obs_names{ "O1" };
+        rm.initialize(par_names, obs_names);
+        Parameters pars;
+        pars.insert("P1", 1.5);
+        int id = rm.add_run(pars);
+        vector<int> n_stored;
+        for (int i = 0; i < 5; i++)
+        {
+            rm.update_run_failed(id);
+            n_stored.push_back(rm.get_num_failed_stored());
+        }
+        CHK(n_stored[1] == 0, "with max_run_fail 3, two failures do not put the run in the failed run file, it holds " + to_string(n_stored[1]));
+        CHK(n_stored[2] == 1, "the third failure puts the run in the failed run file, it holds " + to_string(n_stored[2]));
+        CHK(n_stored[4] == 1, "one run that failed 5 times with max_run_fail 3 is in the failed run file once, it holds " +
+            to_string(n_stored[4]) + " runs (RunManagerAbstract.cpp:586)");
+        CHK(rm.get_num_failed_runs() == 1, "and the run manager still counts 1 failed run, got " + to_string(rm.get_num_failed_runs()));
+    }
+    catch (const exception& e) { CHK(false, string("failed run file check threw: ") + e.what()); }
+    remove(stor.c_str());
+    remove(rnf.c_str());
+}
+
+#ifndef _WIN32
+// restarting from a run storage file has to open the failed run file too, the way
+// RunManagerAbstract::initialize_restart does (RunManagerAbstract.cpp:146) and the serial run
+// manager gets by not overriding it.  the panther one only restarts the run storage file
+// (RunManagerPanther.cpp:612), so the failed run file is never opened and the first run that
+// fails for good throws 'stream not good' from update_run_failed (RunManagerAbstract.cpp:592)
+static void test_rev_rm_panther_restart_failed_file()
+{
+    cout << "[panther: a restart opens the failed run file]" << endl;
+    const string stor = "selftest_rev_rm_rst.rns", rnf = "selftest_rev_rm_rst.rnf", rmr = "selftest_rev_rm_rst.rmr",
+        stor2 = "selftest_rev_rm_rst2.rns", rnf2 = "selftest_rev_rm_rst2.rnf";
+    vector<string> par_names{ "P1" }, obs_names{ "O1" };
+    // a run storage file with two runs waiting, as an interrupted batch leaves it
+    auto make_stor = [&](const string& name)
+    {
+        remove(name.c_str());
+        RunStorage rs(name);
+        rs.reset(par_names, obs_names, name);
+        rs.add_run(vector<double>{ 1.0 }, "run", 0.0);
+        rs.add_run(vector<double>{ 2.0 }, "run", 0.0);
+    };
+    // the serial run manager: restart, then a run fails for good
+    try
+    {
+        make_stor(stor2);
+        remove(rnf2.c_str());
+        RunManagerSerial rm(vector<string>(), vector<string>(), vector<string>(), vector<string>(), vector<string>(),
+            stor2, filesystem::current_path().string(), 1, false, "", 1, false, false);
+        rm.initialize_restart(stor2);
+        CHK(rm.get_nruns() == 2, "the serial run manager restarted with the 2 runs in the file");
+        CHK(rm.get_num_failed_stored() == 0, "after a serial restart the failed run file is open and empty");
+        rm.update_run_failed(0);
+        CHK(rm.get_num_failed_stored() == 1, "after a serial restart a run that fails for good goes in the failed run file");
+    }
+    catch (const exception& e) { CHK(false, string("serial restart threw: ") + e.what()); }
+    // the panther run manager: the same restart
+    try
+    {
+        make_stor(stor);
+        remove(rnf.c_str());
+        ofstream frmr(rmr);
+        string port = kt_free_port();
+        RunManagerPanther pm(stor, port, frmr, 1, 1.15, 100.0, 1.0e30, false, vector<string>(), vector<string>(), 10, 10, true, 1);
+        pm.initialize_restart(stor);
+        CHK(pm.get_nruns() == 2, "the panther run manager restarted with the 2 runs in the file");
+        int n_failed = -1;
+        string err;
+        try { n_failed = pm.get_num_failed_stored(); }
+        catch (const exception& e) { err = e.what(); }
+        CHK(err.empty(), "after a panther restart the failed run file should be open, reading its run count threw: " + err +
+            " (RunManagerPanther.cpp:612)");
+        if (err.empty())
+            CHK(n_failed == 0, "after a panther restart the failed run file is empty, it holds " + to_string(n_failed));
+    }
+    catch (const exception& e) { CHK(false, string("panther restart threw: ") + e.what()); }
+    for (const string& f : { stor, rnf, rmr, stor2, rnf2 })
+        remove(f.c_str());
+}
+
+// a stand-in panther agent on its own thread.  it answers the master's start-up messages,
+// takes the first run it is given and straight away sends partial results for that run id
+// under the group id of the batch before.  when told to (send_current) it sends partial
+// results under the group id the run came with.  it never finishes the run
+struct RevRmPartialAgent
+{
+    int sock = -1;
+    atomic<bool> got_run{ false }, stale_sent{ false }, send_current{ false }, current_sent{ false }, quit{ false };
+    thread t;
+    static bool send_partial(int s, int64_t group_id, int64_t run_id, double o1, double o2)
+    {
+        Parameters pars;
+        pars.insert("P1", 1.0);
+        Observations obs;
+        obs.insert("O1", o1);
+        obs.insert("O2", o2);
+        vector<int8_t> data = Serialization::serialize(pars, vector<string>{ "P1" }, obs, vector<string>{ "O1", "O2" }, 0.0);
+        return NetPackage(NetPackage::PackType::PARTIAL_OBS, group_id, run_id, "").send(s, data.data(), data.size()).first > 0;
+    }
+    RevRmPartialAgent(const string& port)
+    {
+        w_init();
+        sock = (int)::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((unsigned short)stoi(port));
+        if (::connect(sock, (sockaddr*)&addr, sizeof(addr)) != 0) { w_close(sock); sock = -1; return; }
+        t = thread([this]()
+        {
+            char d = '\0';
+            int64_t group_id = 0, run_id = 0;
+            while (!quit)
+            {
+                NetPackage in;
+                if (in.recv(sock).first <= 0) return;
+                NetPackage::PackType ty = in.get_type();
+                if (ty == NetPackage::PackType::REQ_RUNDIR)
+                {
+                    string dir = "rev_rm_partial_agent";
+                    NetPackage(NetPackage::PackType::RUNDIR, 0, 0, "").send(sock, dir.c_str(), dir.size());
+                }
+                else if (ty == NetPackage::PackType::REQ_LINPACK)
+                    NetPackage(NetPackage::PackType::LINPACK, 0, 0, "").send(sock, &d, 0);
+                else if (ty == NetPackage::PackType::START_RUN)
+                {
+                    group_id = in.get_group_id();
+                    run_id = in.get_run_id();
+                    got_run = true;
+                    // one of the two observations, under the group id of the batch before
+                    if (send_partial(sock, group_id - 1, run_id, 777.0, Transformable::no_data))
+                        stale_sent = true;
+                    break;
+                }
+            }
+            while (!quit && !send_current)
+                this_thread::sleep_for(chrono::milliseconds(20));
+            if (!quit && send_partial(sock, group_id, run_id, 1.0, 2.0))
+                current_sent = true;
+            while (!quit)
+                this_thread::sleep_for(chrono::milliseconds(20));
+        });
+    }
+    void stop()
+    {
+        quit = true;
+        if (sock >= 0) { w_close(sock); sock = -1; }
+        if (t.joinable()) t.join();
+    }
+    ~RevRmPartialAgent() { stop(); }
+};
+
+// run ids start again from zero every batch, so a message about a run only means something
+// with its group id.  results that come in under another group id are ignored
+// (RunManagerPanther.cpp:2485), but partial results are left out of that test, so partial
+// results sent late for run 0 of the batch before are stored as run 0 of this batch
+// (RunManagerPanther.cpp:2540).  every wait here has a time limit, about 4 s in all
+static void test_rev_rm_panther_stale_partial()
+{
+    cout << "[panther: partial results from another batch are not stored into this batch's run]" << endl;
+    string rmr = "selftest_rev_rm_ppart.rmr", stor = "selftest_rev_rm_ppart.rns";
+    try
+    {
+        ofstream frmr(rmr);
+        string port = kt_free_port();
+        RunManagerPanther pm(stor, port, frmr, 1, 1.15, 100.0, 1.0e30, false, vector<string>(), vector<string>(), 10, 10, true, 1);
+        Parameters ip;
+        ip.insert("P1", 1.0);
+        Observations io;
+        io.insert("O1", 1.0);
+        io.insert("O2", 1.0);
+        pm.initialize(ip, io);
+        RevRmPartialAgent agent(port);
+        CHK(agent.sock >= 0, "the stand-in agent connected to the master on port " + port);
+        int run_id = pm.add_run(ip);
+        pm.begin_batch();
+        auto since = [](chrono::steady_clock::time_point t) { return chrono::duration<double>(chrono::steady_clock::now() - t).count(); };
+        auto t0 = chrono::steady_clock::now();
+        while ((!agent.stale_sent) && (since(t0) < 10.0))
+            pm.run_slice(0.05);
+        CHK(agent.got_run && agent.stale_sent, "the stand-in agent was given the run and sent partial results under the last batch's group id");
+        // time for the master to read the message
+        auto t1 = chrono::steady_clock::now();
+        while (since(t1) < 1.5)
+            pm.run_slice(0.05);
+        int n_rep = -1, n_tot = -1;
+        bool has = pm.get_partial_info(run_id, n_rep, n_tot);
+        CHK(!has, "partial results sent under the group id of the batch before should be ignored, the master stored them for run " +
+            to_string(run_id) + " of this batch (" + to_string(n_rep) + " of " + to_string(n_tot) +
+            " observations) (RunManagerPanther.cpp:2540)");
+        // and the ones for this batch are kept
+        agent.send_current = true;
+        auto t2 = chrono::steady_clock::now();
+        while ((!agent.current_sent) && (since(t2) < 5.0))
+            pm.run_slice(0.05);
+        auto t3 = chrono::steady_clock::now();
+        while (since(t3) < 1.5)
+            pm.run_slice(0.05);
+        n_rep = -1; n_tot = -1;
+        has = pm.get_partial_info(run_id, n_rep, n_tot);
+        CHK(agent.current_sent && has && (n_rep == 2) && (n_tot == 2),
+            "partial results sent under this batch's group id are stored, 2 of 2 observations (got " + to_string(n_rep) + " of " + to_string(n_tot) + ")");
+        pm.end_batch();
+        agent.stop();
+    }
+    catch (const exception& e) { CHK(false, string("stale partial results check threw: ") + e.what()); }
+    remove(rmr.c_str());
+    remove(stor.c_str()); remove("selftest_rev_rm_ppart.rnf");
+}
+#endif
+
+// ---- utilities / control file reading / transforms: review findings ---------------------
+// each of these checks the reference behaviour and fails on the code as it stands
+
+// box-muller takes log(v1) with v1 in [0,1), so a generator output of 0 gives log(0).
+// mt19937 with the default seed puts out a 0 after 3146916115 draws
+static void test_rev_util_std_normal_zero_draw()
+{
+    cout << "[draw_standard_normal is finite when the generator puts out 0]" << endl;
+    std::mt19937 g;
+    g.discard(3146916115ULL);
+    std::mt19937 peek = g;
+    unsigned long first = peek();
+    CHK(first == 0, "the next mt19937 output after the discard is 0 (test setup): " + to_string(first));
+    double d = draw_standard_normal(g);
+    CHK(std::isfinite(d), "a standard normal draw should be finite, got " + to_string(d) +
+        " (pest_data_structs.cpp:3192)");
+}
+
+// ++tie_by_group works out ratio = par / tie_to with no check for a zero tie_to value.
+// the explicit tied par paths use a ratio of 1.0 when both are zero
+static void test_rev_util_tie_by_group_zero()
+{
+    cout << "[tie_by_group with pars that start at 0.0]" << endl;
+    string name = "selftest_rev_util_tbg";
+    kt_write_pst(name, { "p1 none relative 0.0 -10.0 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.0 -10.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {}, { "++tie_by_group(true)" });
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        try { kt_load(p, name, frec); }
+        catch (...) { cout.rdbuf(old); throw; }
+        cout.rdbuf(old);
+        const map<string, pair<string, double>> tied = p.get_base_par_tran_seq().get_tied_ptr()->get_items();
+        CHK(tied.size() == 1, "one of the two pars is tied to the other: " + to_string(tied.size()));
+        for (auto& t : tied)
+            CHK(std::isfinite(t.second.second), t.first + " tied to " + t.second.first +
+                " should have a finite ratio (1.0 like the explicit tied pars), got " + to_string(t.second.second) +
+                " (Pest.cpp:1564)");
+        // the base par values through the transform, then with the parent moved to 3
+        Parameters pars = p.get_ctl_parameters();
+        p.get_base_par_tran_seq().ctl2active_ctl_ip(pars);
+        Parameters moved = pars;
+        p.get_base_par_tran_seq().active_ctl2ctl_ip(pars);
+        bool finite = true;
+        string vals;
+        for (auto& pv : pars)
+        {
+            vals += " " + pv.first + "=" + to_string(pv.second);
+            if (!std::isfinite(pv.second)) finite = false;
+        }
+        CHK(finite, "the base par values come back from active_ctl2ctl as they went in (0.0), got:" + vals);
+        for (auto& pv : moved)
+            moved.update_rec(pv.first, 3.0);
+        p.get_base_par_tran_seq().active_ctl2ctl_ip(moved);
+        finite = true;
+        vals = "";
+        for (auto& pv : moved)
+        {
+            vals += " " + pv.first + "=" + to_string(pv.second);
+            if (!std::isfinite(pv.second)) finite = false;
+        }
+        CHK(finite, "with the parent moved to 3.0 the tied par is a finite number, got:" + vals);
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("tie_by_group case threw: ") + e.what());
+    }
+    frec.close();
+    kt_cleanup(name);
+}
+
+// reads a control file with the given prior info lines and reports what was read
+static void rev_util_pi_case(const string& label, const vector<string>& pi_lines, const vector<string>& opts)
+{
+    string name = "selftest_rev_util_pi";
+    kt_write_pst(name, { "p1 none relative 1.0 0.1 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 0.1 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og", "regul" }, pi_lines, opts);
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        try { kt_load(p, name, frec); }
+        catch (...) { cout.rdbuf(old); throw; }
+        cout.rdbuf(old);
+        const vector<string>& pinames = p.get_ctl_ordered_pi_names();
+        string got;
+        for (auto& n : pinames) got += " " + n;
+        CHK(pinames.size() == 2 && p.get_prior_info().size() == 2,
+            label + ": 2 prior info equations are read, got " + to_string(pinames.size()) + ":" + got);
+        bool has2 = find(pinames.begin(), pinames.end(), "PI2") != pinames.end();
+        CHK(has2, label + ": PI2 is one of them");
+        if (has2)
+        {
+            PriorInformationRec rec = p.get_prior_info().get_pi_rec("PI2");
+            vector<PIAtom> atoms = rec.get_atoms();
+            string astr;
+            for (auto& a : atoms) astr += " " + to_string(a.factor) + "*" + a.par_name;
+            CHK(atoms.size() == 2 && atoms[0].par_name == "P1" && atoms[1].par_name == "P2" &&
+                atoms[0].factor == 1.0 && atoms[1].factor == 1.0,
+                label + ": PI2 is 1.0 * p1 + 1.0 * p2, got" + astr);
+            CHK(rec.get_obs_value() == 2.0 && rec.get_weight() == 1.0,
+                label + ": PI2 has value 2.0 and weight 1.0, got " + to_string(rec.get_obs_value()) + " and " +
+                to_string(rec.get_weight()));
+        }
+    }
+    catch (const exception& e)
+    {
+        CHK(false, label + ": reading the control file threw: " + e.what());
+    }
+    frec.close();
+    kt_cleanup(name);
+}
+
+// a prior info equation can run over several lines, each continuation line starting with
+// '&' and a space.  the '&' is left in the equation, and a continuation line that is the
+// last line of the file is never added
+static void test_rev_util_pi_continuation()
+{
+    cout << "[prior information '&' continuation lines]" << endl;
+    vector<string> one_line{ "pi1 1.0 * p1 = 1.0 1.0 regul",
+                             "pi2 1.0 * p1 + 1.0 * p2 = 2.0 1.0 regul" };
+    vector<string> two_line{ "pi1 1.0 * p1 = 1.0 1.0 regul",
+                             "pi2 1.0 * p1",
+                             "& + 1.0 * p2 = 2.0 1.0 regul" };
+    // the same equations on one line each, to show the case itself is good
+    rev_util_pi_case("one line each, ++ line after", one_line, { "++max_run_fail(2)" });
+    rev_util_pi_case("one line each, last line of file", one_line, {});
+    rev_util_pi_case("continuation, ++ line after", two_line, { "++max_run_fail(2)" });
+    rev_util_pi_case("continuation, last line of file", two_line, {});
+}
+
+// a par whose name starts with "log" is taken for log(...) in a prior info equation
+static void test_rev_util_pi_log_named_par()
+{
+    cout << "[prior information with a par named log_k1]" << endl;
+    // the control file reader
+    string name = "selftest_rev_util_pilog";
+    kt_write_pst(name, { "log_k1 none relative 1.0 0.1 10.0 pg 1.0 0.0 1",
+                         "k2 log factor 2.0 0.1 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og", "regul" },
+                 { "pi1 1.0 * log_k1 = 2.0 1.0 regul", "pi2 1.0 * log(k2) = 0.3 1.0 regul" },
+                 { "++max_run_fail(2)" });
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        try { kt_load(p, name, frec); }
+        catch (...) { cout.rdbuf(old); throw; }
+        cout.rdbuf(old);
+        vector<PIAtom> a2 = p.get_prior_info().get_pi_rec("PI2").get_atoms();
+        CHK(a2.size() == 1 && a2[0].par_name == "K2" && a2[0].log_trans,
+            "control file: log(k2) is par K2 with the log flag (this one is right)");
+        vector<PIAtom> a1 = p.get_prior_info().get_pi_rec("PI1").get_atoms();
+        CHK(a1.size() == 1 && a1[0].par_name == "LOG_K1" && !a1[0].log_trans,
+            "control file: '1.0 * log_k1' is par LOG_K1 with no log, got par '" +
+            (a1.size() == 1 ? a1[0].par_name : string("?")) + "' log flag " +
+            (a1.size() == 1 && a1[0].log_trans ? "true" : "false") + " (PriorInformation.cpp:251)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("control file with log_k1 in prior info threw: ") + e.what());
+    }
+    frec.close();
+    kt_cleanup(name);
+
+    // the external prior information file path: name, equation, weight, group
+    try
+    {
+        PriorInformation pi;
+        pi.AddRecord(vector<string>{ "PI1", "1.0 * LOG_K1 = 2.0", "1.0", "REGUL" });
+        vector<PIAtom> a1 = pi.get_pi_rec("PI1").get_atoms();
+        CHK(a1.size() == 1 && a1[0].par_name == "LOG_K1" && !a1[0].log_trans,
+            "external file: '1.0 * log_k1' is par LOG_K1 with no log, got par '" +
+            (a1.size() == 1 ? a1[0].par_name : string("?")) + "' log flag " +
+            (a1.size() == 1 && a1[0].log_trans ? "true" : "false") + " (PriorInformation.cpp:318)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("external style record with log_k1 threw: ") + e.what());
+    }
+}
+
+// the old jacobian format stores each entry's position as one 4 byte integer,
+// row + 1 + col * nrow.  for nrow * ncol over 2^31 that does not fit, and the entry is
+// written at a wrong position instead of the save being refused
+static void test_rev_util_orgfmt_big_index()
+{
+    cout << "[save_binary_orgfmt with nrow * ncol > 2^31]" << endl;
+    string fname = "selftest_rev_util_orgfmt.jcb";
+    int n = 70000;
+    vector<string> rnames, cnames;
+    for (int i = 0; i < n; i++)
+    {
+        rnames.push_back("R" + to_string(i));
+        cnames.push_back("C" + to_string(i));
+    }
+    Eigen::SparseMatrix<double> m(n, n);
+    vector<Eigen::Triplet<double>> trips{ Eigen::Triplet<double>(5, 69999, 7.0) };
+    m.setFromTriplets(trips.begin(), trips.end());
+    bool saved = false;
+    try
+    {
+        pest_utils::save_binary_orgfmt(fname, rnames, cnames, m);
+        saved = true;
+    }
+    catch (const exception& e)
+    {
+        // refusing to write a matrix the format cannot hold is a fine answer
+        CHK(true, string("save refused: ") + e.what());
+    }
+    if (saved)
+    {
+        try
+        {
+            vector<string> rn, cn;
+            Eigen::SparseMatrix<double> back;
+            stringstream cap;
+            streambuf* old = cout.rdbuf(cap.rdbuf());
+            try { pest_utils::read_binary(fname, rn, cn, back); }
+            catch (...) { cout.rdbuf(old); throw; }
+            cout.rdbuf(old);
+            string where;
+            for (int k = 0; k < back.outerSize(); ++k)
+                for (Eigen::SparseMatrix<double>::InnerIterator it(back, k); it; ++it)
+                    where += " (" + to_string(it.row()) + "," + to_string(it.col()) + ")=" + to_string(it.value());
+            CHK(back.rows() == n && back.cols() == n && back.nonZeros() == 1 && back.coeff(5, 69999) == 7.0,
+                "the entry 7.0 at (5,69999) is read back where it was saved (or the save throws), got:" + where +
+                " (utilities.cpp:1741)");
+        }
+        catch (const exception& e)
+        {
+            CHK(false, string("reading the saved matrix threw: ") + e.what());
+        }
+    }
+    remove(fname.c_str());
+}
+
+// 't', 'T' and 'tru' are read with boolalpha, which only knows "true" and "false", and
+// the failed read is never checked, so they come back as false
+static void test_rev_util_bool_arg_short_forms()
+{
+    cout << "[parse_string_arg_to_bool with t, T, tru]" << endl;
+    for (const string& s : { string("true"), string("True"), string("1") })
+    {
+        bool r = false;
+        try { r = pest_utils::parse_string_arg_to_bool(s); }
+        catch (...) {}
+        CHK(r, "'" + s + "' is true (this one is right)");
+    }
+    for (const string& s : { string("T"), string("t"), string("tru") })
+    {
+        bool threw = false, r = false;
+        try { r = pest_utils::parse_string_arg_to_bool(s); }
+        catch (...) { threw = true; }
+        CHK(r || threw, "'" + s + "' should be true or be refused with an error, got a silent false (utilities.cpp:961)");
+    }
+    for (const string& s : { string("F"), string("f"), string("fals") })
+    {
+        bool threw = false, r = true;
+        try { r = pest_utils::parse_string_arg_to_bool(s); }
+        catch (...) { threw = true; }
+        CHK(!r || threw, "'" + s + "' is false or refused");
+    }
+}
+
+// check_inputs only looks at parchglim for fixed and tied pars (which never use it), so
+// an adjustable par with a parchglim pest++ does not support gets through and
+// enforce_par_limits throws on it later, in the middle of the run
+static void test_rev_util_parchglim_check()
+{
+    cout << "[check_inputs and an unsupported parchglim on an adjustable par]" << endl;
+    string name = "selftest_rev_util_chglim";
+    for (const string& chglim : { string("relative"), string("absolute(1)") })
+    {
+        kt_write_pst(name, { "p1 none " + chglim + " 1.0 0.1 10.0 pg 1.0 0.0 1",
+                             "p2 none relative 2.0 0.1 10.0 pg 1.0 0.0 1" },
+                     {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+        ofstream frec(name + ".rec");
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        bool loaded = false, check_threw = false;
+        string enforce_msg = "did not throw";
+        Pest p;
+        try
+        {
+            kt_load(p, name, frec);
+            p.get_control_info_4_mod().noptmax = 3;
+            loaded = true;
+            try { p.check_inputs(frec); }
+            catch (const exception&) { check_threw = true; }
+            // what happens later in the run if the check lets it through
+            try
+            {
+                ofstream flog(name + "_perf.log");
+                PerformanceLog pfm(flog);
+                Parameters last = p.get_ctl_parameters();
+                p.get_base_par_tran_seq().ctl2active_ctl_ip(last);
+                Parameters upgrade = last;
+                upgrade.update_rec("P1", 1.5);
+                p.enforce_par_limits(&pfm, upgrade, last, true, true);
+            }
+            catch (const exception& e) { enforce_msg = string("threw '") + e.what() + "'"; }
+        }
+        catch (const exception& e)
+        {
+            // refusing it while reading the control file is as good as check_inputs refusing it
+            check_threw = true;
+            enforce_msg = string("control file read threw '") + e.what() + "'";
+        }
+        cout.rdbuf(old);
+        if (chglim == "relative")
+            CHK(loaded && !check_threw, "parchglim 'relative' on an adjustable par passes check_inputs (this one is right)");
+        else
+            CHK(check_threw, "parchglim '" + chglim + "' on an adjustable par should be an error in check_inputs, "
+                "but it passed; enforce_par_limits then " + enforce_msg + " (Pest.cpp:246)");
+        frec.close();
+        kt_cleanup(name);
+    }
+}
+
 
 int main()
 {
@@ -10454,6 +11555,30 @@ int main()
     run_test(test_glm_restart_upgrade_runs, "test_glm_restart_upgrade_runs");
     run_test(test_center_on_real_dropped, "test_center_on_real_dropped");
     run_test(test_sqp_seek_ies_ensemble_hessian, "test_sqp_seek_ies_ensemble_hessian");
+    run_test(test_rev_svd_maxsing, "test_rev_svd_maxsing");
+    run_test(test_rev_unc_cov_block, "test_rev_unc_cov_block");
+    run_test(test_rev_prior_pred_var_order, "test_rev_prior_pred_var_order");
+    run_test(test_rev_obscov_zero_weight_std, "test_rev_obscov_zero_weight_std");
+    run_test(test_rev_to_unc_roundtrip, "test_rev_to_unc_roundtrip");
+    run_test(test_rev_mat_ascii_roundtrip, "test_rev_mat_ascii_roundtrip");
+    run_test(test_rev_rm_fixed_cursor, "test_rev_rm_fixed_cursor");
+    run_test(test_rev_rm_semi_cursor, "test_rev_rm_semi_cursor");
+    run_test(test_rev_rm_semi_whole_number, "test_rev_rm_semi_whole_number");
+    run_test(test_rev_rm_free_ends_at_marker, "test_rev_rm_free_ends_at_marker");
+    run_test(test_rev_rm_tab_instruction, "test_rev_rm_tab_instruction");
+    run_test(test_rev_rm_tpl_squeeze_exponent, "test_rev_rm_tpl_squeeze_exponent");
+    run_test(test_rev_rm_failed_run_stored_once, "test_rev_rm_failed_run_stored_once");
+#ifndef _WIN32
+    run_test(test_rev_rm_panther_restart_failed_file, "test_rev_rm_panther_restart_failed_file");
+    run_test(test_rev_rm_panther_stale_partial, "test_rev_rm_panther_stale_partial");
+#endif
+    run_test(test_rev_util_std_normal_zero_draw, "test_rev_util_std_normal_zero_draw");
+    run_test(test_rev_util_tie_by_group_zero, "test_rev_util_tie_by_group_zero");
+    run_test(test_rev_util_pi_continuation, "test_rev_util_pi_continuation");
+    run_test(test_rev_util_pi_log_named_par, "test_rev_util_pi_log_named_par");
+    run_test(test_rev_util_orgfmt_big_index, "test_rev_util_orgfmt_big_index");
+    run_test(test_rev_util_bool_arg_short_forms, "test_rev_util_bool_arg_short_forms");
+    run_test(test_rev_util_parchglim_check, "test_rev_util_parchglim_check");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;
