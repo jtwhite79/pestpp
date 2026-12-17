@@ -15513,19 +15513,19 @@ static void test_ies_mm_loc_two_answer_run()
     for (string pn : { "P1", "P2" })
     {
         Eigen::VectorXd a = mm.col(mm.prior, pn), b = mm.col(mm.post, pn);
-        int n = (int)b.size(), same_side = 0, near = 0, neg = 0, pos = 0, closer = 0;
+        int n = (int)b.size(), same_side = 0, n_near = 0, neg = 0, pos = 0, closer = 0;
         for (int i = 0; i < n; i++)
         {
             if ((a[i] < 0.0) == (b[i] < 0.0)) same_side++;
-            if (abs(abs(b[i]) - 1.0) < 0.5) near++;
+            if (abs(abs(b[i]) - 1.0) < 0.5) n_near++;
             if (abs(abs(b[i]) - 1.0) <= abs(abs(a[i]) - 1.0) + 1.0e-12) closer++;
             if (b[i] < 0.0) neg++; else pos++;
         }
         ss.str("");
         ss << "localized multimodal, " << pn << ": of " << n << " realizations " << same_side << " stay on their side of zero, "
-           << near << " end within 0.5 of -1 or +1, " << closer << " end no further from their answer than they started, "
+           << n_near << " end within 0.5 of -1 or +1, " << closer << " end no further from their answer than they started, "
            << neg << " end negative and " << pos << " positive";
-        CHK((n > 0) && (same_side == n) && (near >= (int)(0.8 * n)) && (closer >= (int)(0.8 * n)) && (neg >= n / 4) && (pos >= n / 4), ss.str());
+        CHK((n > 0) && (same_side == n) && (n_near >= (int)(0.8 * n)) && (closer >= (int)(0.8 * n)) && (neg >= n / 4) && (pos >= n / 4), ss.str());
     }
     if (st.err.empty())
     {
@@ -15547,14 +15547,14 @@ static void test_ies_mm_loc_two_answer_run()
         for (string pn : { "P1", "P2" })
         {
             Eigen::VectorXd a = r.col(r.prior, pn), b = r.col(r.post, pn);
-            int n = (int)b.size(), same_side = 0, near = 0, neg = 0;
+            int n = (int)b.size(), same_side = 0, n_near = 0, neg = 0;
             for (int i = 0; i < n; i++)
             {
                 if ((a[i] < 0.0) == (b[i] < 0.0)) same_side++;
-                if (abs(abs(b[i]) - 1.0) < 0.5) near++;
+                if (abs(abs(b[i]) - 1.0) < 0.5) n_near++;
                 if (b[i] < 0.0) neg++;
             }
-            cout << "; " << pn << ": " << same_side << " of " << n << " on their own side, " << near << " within 0.5 of an answer, "
+            cout << "; " << pn << ": " << same_side << " of " << n << " on their own side, " << n_near << " within 0.5 of an answer, "
                  << neg << " negative / " << n - neg << " positive";
         }
         cout << endl;
