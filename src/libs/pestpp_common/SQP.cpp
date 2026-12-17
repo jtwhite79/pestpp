@@ -916,6 +916,19 @@ void SeqQuadProgram::initialize_objfunc()
 			}
 			throw_sqp_error(ss.str());
 		}
+
+		// a dec var the objective does not mention has a coefficient of 0.  the gradient and
+		// objective loops look up every dec var, so leaving it out used to throw a bare
+		// 'map::at' with nothing saying which dec var was missing
+		vector<string> not_in_obj;
+		for (auto& dv : dv_names)
+			if (obj_func_coef_map.find(dv) == obj_func_coef_map.end())
+			{
+				obj_func_coef_map[dv] = 0.0;
+				not_in_obj.push_back(dv);
+			}
+		if (not_in_obj.size() > 0)
+			message(1, "decision variables not in the objective function, given a coefficient of 0: ", not_in_obj);
 	}
 }
 
@@ -2412,10 +2425,14 @@ bool SeqQuadProgram::hessian_update_bfgs(Eigen::VectorXd s_k, Eigen::VectorXd y_
 		{
 			if (get_use_ensemble_grad() && dv.shape().first >= 2)
 			{
+				// calc_objective_hessian returns an empty Covariance only when it fails.  this test
+				// used to be the other way round, and the result was never kept, so a good ensemble
+				// hessian was thrown away for identity under a 'failed' message
 				Covariance obj_hessian = calc_objective_hessian();
-				if (obj_hessian.get_col_names().empty())
+				if (!obj_hessian.get_col_names().empty())
 				{
 					stosag_success = true;
+					hessian = obj_hessian;
 					ss.str("");
 					ss << "successfully computed ensemble-approximated Hessian" << endl;
 					message(1, ss.str());

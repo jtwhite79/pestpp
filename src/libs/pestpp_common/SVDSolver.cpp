@@ -1398,6 +1398,17 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			par_transform.model2ctl_ip(tmp_pars);
 			base_run.update_ctl(tmp_pars, tmp_obs);
 		}
+		// the rnu file holds the base run (id 0), the lambda runs, then any glm_iter_mc
+		// realisation runs.  only the lambda runs have a frozen parameter set in the fpr file
+		num_lamb_runs = 1;
+		{
+			ifstream& fin = file_manager.open_ifile_ext("fpr");
+			string line;
+			while (getline(fin, line))
+				if (line.find("frozen_parameter_set_end") == 0)
+					++num_lamb_runs;
+			file_manager.close_file("fpr");
+		}
 	}
 	else
 	{

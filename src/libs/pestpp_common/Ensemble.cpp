@@ -440,7 +440,7 @@ void Ensemble::draw(int num_reals, Covariance cov, Transformable &tran, const ve
 		}
 		if ((level>2) && (iv > 0))
 		{
-			cout << iv+1 << " invalid values found for " << draw_names[j] << endl;
+			cout << iv << " invalid values found for " << draw_names[j] << endl;
 
 		}
 	}

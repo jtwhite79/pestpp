@@ -1115,9 +1115,12 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
                 break;
             }
         }
+        // the center_on realization can be dropped during the run (a failed run, ies_bad_phi,
+        // reinflation).  the localized solve already falls back to the mean when it is gone
+        // (initialize_for_localized_solve); this used to throw and stop the run instead
         if (obs_center_on.size() == 0) {
-            throw runtime_error(
-                    "EnsembleSolver::nonlocalized_solve: obs_center_on not found for center_on: " + center_on);
+            message(1, "Warning: 'ies_center_on' real '" + center_on + "' not found in the ensemble, reverting to mean...");
+            center_on = "";
         }
     }
     Eigen::MatrixXd obs_resid = ph.get_obs_resid_subset(oe,true,oe_real_names);
@@ -2944,7 +2947,9 @@ void LocalAnalysisUpgradeThread::work(int thread_id, int iter, double cur_lam, b
         weights = local_utils::get_matrix_from_map(obs_names, weight_map);
         parcov_inv = local_utils::get_matrix_from_map(par_names, parcov_inv_map);
 
-        if ((!use_approx) && (Am.rows() == 0))
+        // Am is only used by the full solution in the glm form.  mda never builds it
+        // (prepare_upgrades), so looking it up here threw for mda with ies_use_approx false
+        if ((use_glm_form) && (!use_approx) && (Am.rows() == 0))
         {
             //Am = local_utils::get_matrix_from_map(num_reals, par_names, Am_map).transpose();
             int am_cols = Am_map.at(par_names[0]).size();

@@ -858,6 +858,10 @@ public:
     void set_panther_echo_interval_milliseconds(int _value) {panther_echo_interval_milliseconds = _value;}
     const int get_panther_echo_interval_milliseconds() const { return panther_echo_interval_milliseconds;}
     const int get_panther_timeout_milliseconds() const { return panther_timeout_milliseconds;}
+    void set_panther_recv_timeout_secs(int _value) {panther_recv_timeout_secs = _value;}
+    int get_panther_recv_timeout_secs() const { return panther_recv_timeout_secs;}
+    void set_panther_max_missed_pings(int _value) {panther_max_missed_pings = _value;}
+    int get_panther_max_missed_pings() const { return panther_max_missed_pings;}
     void set_panther_persistent_workers(bool _flag) {panther_persistent_workers = _flag;}
     const bool get_panther_persistent_workers() const {return panther_persistent_workers;}
 	const int get_panther_ping_interval_secs() const { return panther_ping_interval_secs;}
@@ -1180,6 +1184,8 @@ private:
 	bool panther_echo;
 	vector<string> panther_transfer_on_finish, panther_transfer_on_fail;
     int panther_timeout_milliseconds;
+    int panther_recv_timeout_secs;
+    int panther_max_missed_pings;
     int panther_echo_interval_milliseconds;
     bool panther_persistent_workers;
 	int panther_ping_interval_secs;

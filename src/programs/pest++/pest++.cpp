@@ -293,6 +293,8 @@ int main(int argc, char* argv[]) {
 					pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
 				// hmac signing of panther messages - a no-op when panther_secret is not set
 				dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+				dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+				dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
 				// host failure screening is a master-side policy, so it is set here rather than threaded
 				// through the constructor's already long parameter list
 				dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(

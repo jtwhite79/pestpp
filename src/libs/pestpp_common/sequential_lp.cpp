@@ -1274,10 +1274,12 @@ void sequentialLP::iter_presolve()
 			pest_utils::read_res(res_filename, current_constraints_sim);
 			f_rec << "done" << endl;
 			cout << "done" << endl;
+			// run the stack runs now so process_runs() below can read them
 			if ((constraints.should_update_chance(slp_iter-1)) && (!constraints.get_use_fosm()))
+			{
 				constraints.add_runs(slp_iter, current_pars,current_constraints_sim, run_mgr_ptr);
-			
-
+				drive_run_batch(run_mgr_ptr);
+			}
 		}
 		else
 		{

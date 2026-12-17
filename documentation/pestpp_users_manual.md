@@ -233,6 +233,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
             - [5.3.5.22 panther_worker_status_file()](#s9-3-5-22)
             - [5.3.5.23 panther_agent_max_failed_run_delta()](#s9-3-5-23)
             - [5.3.5.24 panther_secret()](#s9-3-5-24)
+            - [5.3.5.25 panther_recv_timeout_secs()](#s9-3-5-25)
+            - [5.3.5.26 panther_max_missed_pings()](#s9-3-5-26)
     - [5.4 Run Book-Keeping Files](#s9-4)
         - [5.4.1 Failed Run Storage File](#s9-4-1)
         - [5.4.2 All Runs Storage File](#s9-4-2)
@@ -2800,6 +2802,16 @@ Supplying *panther_secret(<string>)* turns on signing of every message between t
 The secret must be at least 20 characters long, and the manager and agents stop with an error if it is shorter. Use a long random string, not a word or a number. The secret is only as safe as the control file that holds it, and anyone who has that file can sign messages. The secret is never written to the record file or the run management record file.
 
 Signing stops messages from being forged or changed. It does not hide them: parameter values, model outputs and transferred files can still be read by anyone who can watch the network traffic.
+
+#### <a id='s9-3-5-25' />5.3.5.25 panther_recv_timeout_secs()
+
+When an agent starts sending a message, the manager reads the whole message before it does anything else. If the agent's machine loses power or its network part way through sending, nothing tells the manager the connection is gone, and without a limit the manager would wait for the rest of the message for ever while every other agent sat idle. *panther_recv_timeout_secs* sets how long, in seconds, the manager waits for more of a message once an agent has started sending it. If nothing more arrives in that time, the manager drops that agent and puts its run back in the queue, the same as for any other lost agent. The run is not counted as a failed run.
+
+The limit is on silence, not on the whole message: a large message that arrives slowly but steadily is never cut off. While the manager is waiting it does not serve any other agent, so a smaller value means a shorter pause when an agent dies part way through a message, but a value that is too small risks dropping an agent whose machine was only briefly stalled (for example, by heavy swapping or a virtual machine being paused). The default is 120 seconds. A value of 0 turns the limit off, so the manager waits for as long as it takes.
+
+#### <a id='s9-3-5-26' />5.3.5.26 panther_max_missed_pings()
+
+The manager pings each agent periodically (see *panther_ping_interval_secs*). An agent answers pings at once, between runs and while its model is running, so an agent that answers nothing for a whole ping interval is most likely on a machine that has frozen, lost power or lost its network, without the connection having been closed. *panther_max_missed_pings* sets how many pings in a row an agent can leave unanswered before the manager drops it and puts any run it had back in the queue; the run is not counted as a failed run. Anything at all received from the agent resets the count. An agent with three or more missed pings is no longer counted as available when the manager decides whether a run can be tried again on another agent. The default is 10, which, with pings every 60 to 120 seconds, means 10 to 20 minutes of complete silence. The smallest allowed value is 1.
 
 When *panther_secret* is not supplied, which is the default, the manager and agents use the original, unsigned messages, and builds of PEST++ with and without this option work together as before. When it is supplied, every agent must also have it and must be a build that supports it. An agent from an older build, or one given no secret or a different secret, is turned away by the manager with a message in the run management record file. An agent that has the secret but connects to a manager without it stops with a message saying so.
 

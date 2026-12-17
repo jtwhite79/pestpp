@@ -1604,6 +1604,8 @@ pestpp_status pestpp_create(const pestpp_create_options* opts, pestpp_handle* ou
                 opt.get_panther_ping_interval_secs()));
             // hmac signing of panther messages - a no-op when panther_secret is not set
             dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_panther_secret(opt.get_panther_secret());
+            dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_recv_timeout_secs(opt.get_panther_recv_timeout_secs());
+            dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_max_missed_pings(opt.get_panther_max_missed_pings());
             // not a constructor argument, so it needs the setter - the same call all seven
             // executables make. without it the option is read and reported but never reaches
             // the run manager, which then screens on its own default no matter what the control

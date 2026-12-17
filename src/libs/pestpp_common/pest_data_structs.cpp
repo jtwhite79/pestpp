@@ -1629,6 +1629,16 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
         return true;
 
     }
+    else if (key == "PANTHER_MAX_MISSED_PINGS")
+    {
+        convert_ip(value, panther_max_missed_pings);
+        return true;
+    }
+    else if (key == "PANTHER_RECV_TIMEOUT_SECS")
+    {
+        convert_ip(value, panther_recv_timeout_secs);
+        return true;
+    }
     else if (key == "PANTHER_MASTER_ECHO_INTERVAL_MILLISECONDS")
     {
         convert_ip(value, panther_echo_interval_milliseconds);
@@ -2148,6 +2158,8 @@ void PestppOptions::summary_legacy(ostream& os) const
     for (auto& file : panther_transfer_on_fail)
         os << file << endl;
     os << "panther_timeout_milliseconds: " << panther_timeout_milliseconds << endl;
+    os << "panther_recv_timeout_secs: " << panther_recv_timeout_secs << endl;
+    os << "panther_max_missed_pings: " << panther_max_missed_pings << endl;
     os << "panther_echo_interval_milliseconds: " << panther_echo_interval_milliseconds << endl;
     os << "panther_persistent_workers: " << panther_persistent_workers << endl;
 
@@ -2733,6 +2745,8 @@ void PestppOptions::set_defaults_legacy()
     set_panther_transfer_on_finish(vector<string>{});
     set_panther_transfer_on_fail(vector<string>{});
     set_panther_timeout_milliseconds(-999);
+    set_panther_recv_timeout_secs(120);
+    set_panther_max_missed_pings(10);
     set_panther_echo_interval_milliseconds(1000);
     set_panther_persistent_workers(true);
 	set_panther_ping_interval_secs(60);

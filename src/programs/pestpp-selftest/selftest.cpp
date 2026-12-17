@@ -54,8 +54,11 @@
 #include "Regularization.h"
 #include "GLM.h"
 #include "QSqrtMatrix.h"
+#include "eigen_tools.h"
+#include "system_variables.h"
 #ifndef _WIN32
 #include <unistd.h>
+#include <sys/wait.h>
 #endif
 
 using namespace std;
@@ -166,6 +169,18 @@ struct SqpProbe : public SeqQuadProgram
     bool p_use_subset()         const { return get_use_subset(); }
     bool p_use_ensemble_grad()  const { return get_use_ensemble_grad(); }
 };
+
+// seek_ies, hessian and hessian_update_bfgs are private in SeqQuadProgram, so a subclass
+// can't reach them.  naming a private member in an explicit template instantiation is
+// allowed, so this hands back a pointer to it without touching SQP.h
+template<typename Tag, typename Tag::type M>
+struct SqpPrivate { friend typename Tag::type sqp_private(Tag) { return M; } };
+struct SqpSeekIes { typedef bool SeqQuadProgram::* type; friend type sqp_private(SqpSeekIes); };
+struct SqpHessian { typedef Covariance SeqQuadProgram::* type; friend type sqp_private(SqpHessian); };
+struct SqpBfgs { typedef bool (SeqQuadProgram::* type)(Eigen::VectorXd, Eigen::VectorXd, Covariance); friend type sqp_private(SqpBfgs); };
+template struct SqpPrivate<SqpSeekIes, &SeqQuadProgram::seek_ies>;
+template struct SqpPrivate<SqpHessian, &SeqQuadProgram::hessian>;
+template struct SqpPrivate<SqpBfgs, &SeqQuadProgram::hessian_update_bfgs>;
 
 static int g_fail = 0;
 static int g_total = 0;
@@ -7617,6 +7632,334 @@ static void test_panther_stop_batch_cleared()
     remove(stor.c_str()); remove("selftest_kt_pstop.rnf");
 }
 
+#ifndef _WIN32
+#include <sys/resource.h>
+// cpu seconds this process has used so far (user + system)
+static double kt_process_cpu_sec()
+{
+    rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1.0e-6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1.0e-6;
+}
+
+// a free tcp port on this machine, for a master to listen on
+static string kt_free_port()
+{
+    w_init();
+    int s = (int)::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    ::bind(s, (sockaddr*)&addr, sizeof(addr));
+    socklen_t len = sizeof(addr);
+    ::getsockname(s, (sockaddr*)&addr, &len);
+    w_close(s);
+    return to_string(ntohs(addr.sin_port));
+}
+
+// a stand-in panther agent on its own thread. it answers the master's start-up messages the
+// way a real agent does, takes the first run it is given and then goes quiet with its socket
+// still open, the way an agent on a host that has frozen does. with send_partial it first
+// sends part of a run-finished message, the way an agent on a host that loses power part way
+// through sending its results does. it stays quiet until stop() is called
+struct KtSilentAgent
+{
+    int sock = -1;
+    atomic<bool> got_run{ false }, partial_sent{ false }, quit{ false };
+    thread t;
+    KtSilentAgent(const string& port, bool send_partial)
+    {
+        w_init();
+        sock = (int)::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((unsigned short)stoi(port));
+        if (::connect(sock, (sockaddr*)&addr, sizeof(addr)) != 0) { w_close(sock); sock = -1; return; }
+        t = thread([this, send_partial]()
+        {
+            char d = '\0';
+            while (!quit)
+            {
+                NetPackage in;
+                if (in.recv(sock).first <= 0) return;
+                NetPackage::PackType ty = in.get_type();
+                if (ty == NetPackage::PackType::REQ_RUNDIR)
+                {
+                    string dir = "kt_silent_agent";
+                    NetPackage(NetPackage::PackType::RUNDIR, 0, 0, "").send(sock, dir.c_str(), dir.size());
+                }
+                else if (ty == NetPackage::PackType::REQ_LINPACK)
+                    NetPackage(NetPackage::PackType::LINPACK, 0, 0, "").send(sock, &d, 0);
+                else if (ty == NetPackage::PackType::START_RUN)
+                {
+                    got_run = true;
+                    if (send_partial)
+                    {
+                        // the first 10 bytes of a run-finished message, and then nothing
+                        int a = -1, b = -1;
+                        if (hmac_loopback_pair(a, b))
+                        {
+                            vector<double> vals(10, 1.0);
+                            NetPackage(NetPackage::PackType::RUN_FINISHED, in.get_group_id(), in.get_run_id(), "")
+                                .send(a, vals.data(), vals.size() * sizeof(double));
+                            int8_t buf[10];
+                            int64_t n = 10;
+                            w_recvall(b, buf, &n);
+                            n = 10;
+                            w_sendall(sock, buf, &n);
+                            w_close(a); w_close(b);
+                            partial_sent = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            while (!quit)
+                this_thread::sleep_for(chrono::milliseconds(20));
+        });
+    }
+    void stop()
+    {
+        quit = true;
+        if (sock >= 0) { w_close(sock); sock = -1; }
+        if (t.joinable()) t.join();
+    }
+    ~KtSilentAgent() { stop(); }
+};
+
+// panther: an agent that stops answering mid-run, with its socket still open, has to be
+// noticed by its missed pings.  the check for a missed ping looks at a copy of the master's
+// fd list rather than at what select() returned, so it never fires
+// (RunManagerPanther.cpp:1478).  pinged every second here, so after 5 quiet seconds at least
+// 3 pings have gone unanswered.  the same batch shows how much cpu the master burns while
+// it waits on the one run: the wait is a select() with a 250 microsecond timeout and a look
+// for pest.stp every pass (RunManagerPanther.cpp:1540)
+static void test_panther_missed_pings()
+{
+    cout << "[panther: an agent that goes quiet mid-run misses its pings, and the master waits without spinning]" << endl;
+    string rmr = "selftest_kt_pping.rmr", stor = "selftest_kt_pping.rns";
+    {
+        ofstream frmr(rmr);
+        string port = kt_free_port();
+        RunManagerPanther pm(stor, port, frmr, 1, 1.15, 100.0, 1.0e30, false, vector<string>(), vector<string>(), 10, 10, true, 1);
+        Parameters ip;
+        ip.insert("P1", 1.0);
+        Observations io;
+        io.insert("O1", 1.0);
+        pm.initialize(ip, io);
+        KtSilentAgent agent(port, false);
+        CHK(agent.sock >= 0, "the stand-in agent connected to the master on port " + port);
+        pm.add_run(ip);
+        pm.begin_batch();
+        auto t0 = chrono::steady_clock::now();
+        auto since = [](chrono::steady_clock::time_point t) { return chrono::duration<double>(chrono::steady_clock::now() - t).count(); };
+        while ((!agent.got_run) && (since(t0) < 10.0))
+            pm.run_slice(0.05);
+        CHK(agent.got_run, "the stand-in agent was given the run");
+        auto t1 = chrono::steady_clock::now();
+        double cpu0 = kt_process_cpu_sec();
+        while (since(t1) < 5.0)
+            pm.run_slice(0.05);
+        double wall = since(t1), cpu = kt_process_cpu_sec() - cpu0;
+        cout << "  master cpu while waiting: " << cpu << " s in " << wall << " s" << endl;
+        int fails = -1;
+        string state;
+        for (auto& ws : pm.get_worker_states())
+            if (ws.work_dir == "kt_silent_agent") { fails = ws.n_failed_pings; state = ws.state; }
+        CHK(fails >= 3, "an agent quiet for 5 s with a 1 s ping should have missed at least 3 pings, the master counts " +
+            to_string(fails) + " (state " + state + ") (RunManagerPanther.cpp:1478)");
+        CHK(cpu < 0.25 * wall, "the master waiting on one run should be mostly idle, it used " + to_string(cpu) +
+            " cpu seconds in " + to_string(wall) + " s (RunManagerPanther.cpp:1540)");
+        pm.end_batch();
+        agent.stop();
+    }
+    remove(rmr.c_str());
+    remove(stor.c_str()); remove("selftest_kt_pping.rnf");
+}
+
+// panther_max_missed_pings: an agent that goes quiet mid-run with its socket still open is
+// dropped after that many missed pings in a row, and its run goes back in the queue without
+// counting as a failure.  pinged every second and the limit set to 3, the agent here should
+// be gone within a few seconds
+static void test_panther_drop_after_missed_pings()
+{
+    cout << "[panther: an agent quiet for panther_max_missed_pings pings is dropped and its run requeued]" << endl;
+    {
+        PestppOptions o;
+        o.set_defaults();
+        CHK(o.get_panther_max_missed_pings() == 10, "panther_max_missed_pings defaults to 10, got " + to_string(o.get_panther_max_missed_pings()));
+        CHK(o.set_option("PANTHER_MAX_MISSED_PINGS", "5") == PestppOptions::ARG_STATUS::ARG_ACCEPTED && o.get_panther_max_missed_pings() == 5,
+            "panther_max_missed_pings(5) is accepted");
+        CHK(o.set_option("PANTHER_MAX_MISSED_PINGS", "0") == PestppOptions::ARG_STATUS::ARG_INVALID,
+            "panther_max_missed_pings(0) is refused");
+    }
+    string rmr = "selftest_kt_pdrop.rmr", stor = "selftest_kt_pdrop.rns";
+    {
+        ofstream frmr(rmr);
+        string port = kt_free_port();
+        RunManagerPanther pm(stor, port, frmr, 1, 1.15, 100.0, 1.0e30, false, vector<string>(), vector<string>(), 10, 10, true, 1);
+        CHK(pm.get_max_missed_pings() == 10, "the master's missed ping limit starts at 10");
+        pm.set_max_missed_pings(3);
+        Parameters ip;
+        ip.insert("P1", 1.0);
+        Observations io;
+        io.insert("O1", 1.0);
+        pm.initialize(ip, io);
+        KtSilentAgent agent(port, false);
+        CHK(agent.sock >= 0, "the stand-in agent connected to the master on port " + port);
+        int run_id = pm.add_run(ip);
+        pm.begin_batch();
+        auto since = [](chrono::steady_clock::time_point t) { return chrono::duration<double>(chrono::steady_clock::now() - t).count(); };
+        auto t0 = chrono::steady_clock::now();
+        while ((!agent.got_run) && (since(t0) < 10.0))
+            pm.run_slice(0.05);
+        CHK(agent.got_run, "the stand-in agent was given the run");
+        auto present = [&]()
+        {
+            for (auto& ws : pm.get_worker_states())
+                if (ws.work_dir == "kt_silent_agent") return true;
+            return false;
+        };
+        auto t1 = chrono::steady_clock::now();
+        while (present() && (since(t1) < 15.0))
+            pm.run_slice(0.05);
+        double took = since(t1);
+        CHK(!present(), "an agent quiet for 3 pings a second apart should be dropped, it is still there after " + to_string(took) + " s");
+        vector<PantherRunState> rs = pm.get_run_states(vector<int>{ run_id });
+        CHK(rs.size() == 1 && rs[0].status == PantherRunStatus::QUEUED && rs[0].n_failures == 0,
+            "its run is back in the queue, not counted as failed (status " + (rs.empty() ? string("none") : to_string((int)rs[0].status)) + ")");
+        pm.end_batch();
+        agent.stop();
+    }
+    remove(rmr.c_str());
+    remove(stor.c_str()); remove("selftest_kt_pdrop.rnf");
+}
+
+// panther: an agent whose host dies part way through sending a message leaves the master
+// in a blocking recv() (network_wrapper.cpp:399).  without a timeout the master waits for
+// ever and the batch hangs.  panther_recv_timeout_secs (default 120) limits how long a recv()
+// waits for the rest of a message; set to 2 s here, the master should give up on the agent
+// after about 2 s, drop it and put its run back in the queue.  if the master does not come
+// back, the test closes the agent's socket after 8 s, so the selftest itself never hangs
+static void test_panther_partial_message()
+{
+    cout << "[panther: a half-sent message from one agent stops the master only for panther_recv_timeout_secs]" << endl;
+    {
+        PestppOptions o;
+        o.set_defaults();
+        CHK(o.get_panther_recv_timeout_secs() == 120, "panther_recv_timeout_secs defaults to 120, got " + to_string(o.get_panther_recv_timeout_secs()));
+        CHK(o.set_option("PANTHER_RECV_TIMEOUT_SECS", "30") == PestppOptions::ARG_STATUS::ARG_ACCEPTED && o.get_panther_recv_timeout_secs() == 30,
+            "panther_recv_timeout_secs(30) is accepted");
+        CHK(o.set_option("PANTHER_RECV_TIMEOUT_SECS", "0") == PestppOptions::ARG_STATUS::ARG_ACCEPTED && o.get_panther_recv_timeout_secs() == 0,
+            "panther_recv_timeout_secs(0) turns it off");
+        CHK(o.set_option("PANTHER_RECV_TIMEOUT_SECS", "-5") == PestppOptions::ARG_STATUS::ARG_INVALID,
+            "a negative panther_recv_timeout_secs is refused");
+    }
+    string rmr = "selftest_kt_ppart.rmr", stor = "selftest_kt_ppart.rns";
+    {
+        ofstream frmr(rmr);
+        string port = kt_free_port();
+        RunManagerPanther pm(stor, port, frmr, 1, 1.15, 100.0, 1.0e30, false, vector<string>(), vector<string>(), 10, 10, true, 1);
+        Parameters ip;
+        ip.insert("P1", 1.0);
+        Observations io;
+        io.insert("O1", 1.0);
+        pm.initialize(ip, io);
+        CHK(pm.get_recv_timeout_secs() == 120, "the master's recv timeout starts at 120 s");
+        pm.set_recv_timeout_secs(2);
+        KtSilentAgent agent(port, true);
+        CHK(agent.sock >= 0, "the stand-in agent connected to the master on port " + port);
+        int run_id = pm.add_run(ip);
+        pm.begin_batch();
+        auto since = [](chrono::steady_clock::time_point t) { return chrono::duration<double>(chrono::steady_clock::now() - t).count(); };
+        // the backstop, started before the batch: 8 s after the half message goes out, close
+        // the agent's socket, which lets a stuck recv() go
+        atomic<bool> done{ false };
+        thread backstop([&]()
+        {
+            auto tb = chrono::steady_clock::now();
+            while (!done && !agent.partial_sent && (since(tb) < 20.0))
+                this_thread::sleep_for(chrono::milliseconds(20));
+            tb = chrono::steady_clock::now();
+            while (!done && (since(tb) < 8.0))
+                this_thread::sleep_for(chrono::milliseconds(20));
+            if (!done)
+                agent.stop();
+        });
+        // the longest single run_slice() from the moment the half message is out
+        double longest = 0.0;
+        bool seen_partial = false;
+        auto t0 = chrono::steady_clock::now(), t1 = t0;
+        while (since(t0) < 20.0)
+        {
+            auto ts = chrono::steady_clock::now();
+            pm.run_slice(0.05);
+            if (agent.partial_sent)
+            {
+                if (!seen_partial) { seen_partial = true; t1 = chrono::steady_clock::now(); }
+                longest = max(longest, since(ts));
+                if (since(t1) > 3.0) break;
+            }
+        }
+        done = true;
+        backstop.join();
+        CHK(seen_partial, "the stand-in agent took the run and sent part of its results");
+        CHK(longest < 4.0, "with one agent's message half sent and a 2 s timeout, the master should come back in about 2 s, the longest run_slice() took " +
+            to_string(longest) + " s (network_wrapper.cpp:399)");
+        bool still_there = false;
+        for (auto& ws : pm.get_worker_states())
+            if (ws.work_dir == "kt_silent_agent") still_there = true;
+        CHK(!still_there, "the agent that went quiet part way through a message is dropped");
+        vector<PantherRunState> rs = pm.get_run_states(vector<int>{ run_id });
+        CHK(rs.size() == 1 && rs[0].status == PantherRunStatus::QUEUED && rs[0].n_failures == 0,
+            "its run is back in the queue, not counted as failed (status " + (rs.empty() ? string("none") : to_string((int)rs[0].status)) + ")");
+        pm.end_batch();
+        agent.stop();
+    }
+    remove(rmr.c_str());
+    remove(stor.c_str()); remove("selftest_kt_ppart.rnf");
+}
+
+// the serial run manager waits for each model run in a loop with no sleep in it, looking for
+// pest.stp every pass (RunManagerSerial.cpp:85), so it burns a whole core for as long as
+// the model runs.  the model here just sleeps for 3 s
+static void test_serial_wait_cpu()
+{
+    cout << "[serial run manager: waiting on a model run uses little cpu]" << endl;
+    const string tpl = "selftest_kt_scpu.tpl", inp = "selftest_kt_scpu.in", ins = "selftest_kt_scpu.ins",
+        out = "selftest_kt_scpu.out", script = "selftest_kt_scpu.sh", stor = "selftest_kt_scpu.rns";
+    { ofstream f(tpl); f << "ptf ~" << endl << "~ p1     ~" << endl; }
+    { ofstream f(ins); f << "pif ~" << endl << "l1 !o1!" << endl; }
+    { ofstream f(script); f << "sleep 3" << endl << "cp " << inp << " " << out << endl; }
+    vector<string> par_names{ "P1" }, obs_names{ "O1" };
+    {
+        RunManagerSerial rm(vector<string>{ "sh " + script }, vector<string>{ tpl }, vector<string>{ inp },
+            vector<string>{ ins }, vector<string>{ out }, stor, filesystem::current_path().string(), 1,
+            false, "", 1, false, false);
+        rm.initialize(par_names, obs_names);
+        Parameters pars;
+        pars.insert("P1", 1.5);
+        int id = rm.add_run(pars);
+        auto t0 = chrono::steady_clock::now();
+        double cpu0 = kt_process_cpu_sec();
+        rm.run();
+        double wall = chrono::duration<double>(chrono::steady_clock::now() - t0).count(), cpu = kt_process_cpu_sec() - cpu0;
+        cout << "  serial cpu while waiting: " << cpu << " s in " << wall << " s" << endl;
+        Parameters rp;
+        Observations ro;
+        CHK(rm.get_run(id, rp, ro), "the 3 s model run finished");
+        CHK(cpu < 0.25 * wall, "waiting on a 3 s model run should be mostly idle, the run manager used " + to_string(cpu) +
+            " cpu seconds in " + to_string(wall) + " s (RunManagerSerial.cpp:85)");
+    }
+    for (const string& f : { tpl, inp, ins, out, script, stor, string("run.info"), string("selftest_kt_scpu.rnf") })
+        remove(f.c_str());
+}
+#endif
+
 
 // a secondary marker that is not on the line a line advance moved to is an error.  it used
 // to start the instruction line over, so the line advance ran again and the marker was
@@ -9084,6 +9427,269 @@ static void test_center_on_dropped_weights()
     kt_cleanup_prefix(name);
 }
 
+// mda has no full solution, but the localized solve thread decides whether to look up the
+// full solution's Am matrix from ies_use_approx alone (EnsembleMethodUtils.cpp:2947).  Am is
+// only built for a solve that is not mda (:9102), so mda with a localizer and
+// ies_use_approx(false) looks up an Am that was never built and throws.  the same happens on
+// an esmda cycle of ies_reinflate_solver in an ies run with ies_use_approx(false), and with a
+// negative ies_reg_factor, which sets ies_use_approx false itself
+static void test_mda_localizer_full_solution()
+{
+    cout << "[ies mda with a localizer and ies_use_approx(false) runs its upgrade]" << endl;
+    string name = "selftest_kt_mdaloc";
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 1.0 og", "o2 0.7 1.0 og", "o3 1.0 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(10)", "++ies_use_mda(true)", "++ies_use_approx(false)",
+          "++ies_localizer(" + name + "_loc.csv)", "++ies_num_threads(1)" });
+    {
+        // each obs informs only the pars it depends on
+        ofstream f(name + "_loc.csv");
+        f << "obsnme,p1,p2" << endl << "o1,1.0,0.0" << endl << "o2,0.0,1.0" << endl << "o3,1.0,1.0" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup", err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = 1;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        IterEnsembleSmoother ies(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        ies.initialize();
+        where = "the first mda iteration";
+        ies.iterate_2_solution();
+        where = "";
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    CHK(where.empty(), "mda with a localizer and ies_use_approx(false) should run (mda never uses the full solution's Am), threw during " +
+        where + ": " + err + " (EnsembleMethodUtils.cpp:2947)");
+    kt_cleanup_prefix(name);
+}
+
+#ifndef _WIN32
+// matrix_del_rows_cols, asked to remove rows only (Jacobian::remove_rows, used when a base
+// jacobian has obs or prior info that are not in the control file), builds its permutation
+// from the column count (eigen_tools.cpp:139).  with more rows than columns, which is the
+// usual jacobian shape, a row index >= the column count lands outside the permutation and
+// the product writes outside the matrix.  run in a child process, so if it corrupts memory
+// or crashes, that shows up here as a failed check instead of taking the selftest down
+static void test_matrix_del_rows()
+{
+    cout << "[matrix_del_rows_cols removes rows from a matrix with more rows than columns]" << endl;
+    // 5 rows (obs) x 2 cols (pars), entry (i, j) = 10 i + j + 1; remove rows 1 and 4
+    int fd[2];
+    if (pipe(fd) != 0) { CHK(false, "pipe for the child process"); return; }
+    cout.flush();
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        close(fd[0]);
+        Eigen::SparseMatrix<double> m(5, 2);
+        for (int i = 0; i < 5; i++)
+            for (int j = 0; j < 2; j++)
+                m.insert(i, j) = 10.0 * i + j + 1;
+        matrix_del_rows_cols(m, vector<size_t>{ 1, 4 }, true, false);
+        Eigen::MatrixXd d = Eigen::MatrixXd(m);
+        // what it should be: rows 0, 2 and 3
+        Eigen::MatrixXd want(3, 2);
+        want << 1, 2, 21, 22, 31, 32;
+        string res;
+        if ((d.rows() != 3) || (d.cols() != 2))
+            res = "got a " + to_string(d.rows()) + " x " + to_string(d.cols()) + " matrix";
+        else if ((d - want).cwiseAbs().maxCoeff() > 1.0e-12)
+        {
+            stringstream ss;
+            ss << "got rows [" << d.row(0) << "], [" << d.row(1) << "], [" << d.row(2) << "]";
+            res = ss.str();
+        }
+        else
+            res = "ok";
+        ssize_t nw = write(fd[1], res.c_str(), res.size());
+        (void)nw;
+        close(fd[1]);
+        _exit(0);
+    }
+    close(fd[1]);
+    string out;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fd[0], buf, sizeof(buf))) > 0)
+        out.append(buf, n);
+    close(fd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    string what;
+    if (WIFSIGNALED(status))
+        what = "it crashed (signal " + to_string(WTERMSIG(status)) + ")";
+    else
+        what = out.empty() ? string("it gave no answer") : out;
+    CHK(out == "ok", "removing rows 1 and 4 from a 5 x 2 matrix should leave rows 0, 2 and 3 ([1 2], [21 22], [31 32]), " +
+        what + " (eigen_tools.cpp:139)");
+}
+#endif
+
+// OperSys::double_is_invalid is what Ensemble::draw uses to catch nan and inf draws (for
+// example from a zero variance in a .cov or .unc file).  it only tests anything with the
+// intel compiler or on windows (system_variables.cpp:359), so with gcc or clang on mac and
+// linux it always says the value is fine and nan draws go to the model
+static void test_double_is_invalid()
+{
+    cout << "[double_is_invalid catches nan and inf on every platform]" << endl;
+    double nan_v = numeric_limits<double>::quiet_NaN(), inf_v = numeric_limits<double>::infinity();
+    CHK(OperSys::double_is_invalid(nan_v), "nan should be invalid, double_is_invalid says it is fine (system_variables.cpp:359)");
+    CHK(OperSys::double_is_invalid(inf_v) && OperSys::double_is_invalid(-inf_v),
+        "inf and -inf should be invalid, double_is_invalid says they are fine (system_variables.cpp:359)");
+    CHK(!OperSys::double_is_invalid(1.5) && !OperSys::double_is_invalid(0.0), "ordinary numbers are fine");
+}
+
+// FileManager: an output file that fails to open (locked by another program on windows, or
+// its folder not writable) is not noticed - only bad() is checked, and a failed open sets
+// failbit (FileManager.cpp:162).  close_file() only forgets a stream that is open, so the
+// dead stream stays, and every later open of the same file hands back that same dead
+// stream, so the file is never written again even after the problem has gone.  here the
+// first open fails because its folder does not exist yet; the folder is then made and the
+// file opened again, the way glm and opt open and close the .par file every iteration
+static void test_filemanager_failed_open()
+{
+    cout << "[FileManager: an output file that failed to open once can be opened again]" << endl;
+    string dir = "selftest_kt_fmopen_dir", fname = dir + "/out.par";
+    filesystem::remove_all(dir);
+    {
+        FileManager fm("selftest_kt_fmopen");
+        fm.open_ofile_ext("rec");
+        bool threw = false;
+        try
+        {
+            ofstream& f1 = fm.open_ofile_absolute("par", fname);
+            f1 << "first" << endl;
+        }
+        catch (const exception&) { threw = true; }
+        fm.close_file("par");
+        filesystem::create_directory(dir);
+        bool threw2 = false;
+        try
+        {
+            ofstream& f2 = fm.open_ofile_absolute("par", fname);
+            f2 << "second" << endl;
+            f2.flush();
+        }
+        catch (const exception&) { threw2 = true; }
+        fm.close_file("par");
+        string got;
+        {
+            ifstream fin(fname);
+            getline(fin, got);
+        }
+        CHK(!threw2 && got == "second", string("once its folder exists, the file should open and be written, ") +
+            (threw2 ? "the second open threw" : (filesystem::exists(fname) ? "it holds '" + got + "'" : "it was never made")) +
+            (threw ? "" : "; the first, failed open said nothing either") + " (FileManager.cpp:162)");
+        fm.close_file("rec");
+        string rec;
+        {
+            ifstream fin("selftest_kt_fmopen.rec");
+            stringstream ss;
+            ss << fin.rdbuf();
+            rec = ss.str();
+        }
+        CHK(rec.find("could not open file '" + fname + "'") != string::npos,
+            "the failed open should be reported in the rec file, it is not");
+    }
+    {
+        // without the rec file there is no record of the run, so a failed rec open stops it
+        FileManager fm("selftest_kt_fmopen");
+        bool threw = false;
+        try { fm.open_ofile_absolute("rec", "selftest_kt_fmopen_missing_dir/case.rec"); }
+        catch (const exception&) { threw = true; }
+        CHK(threw, "a rec file that cannot be opened should stop the run, it did not");
+    }
+    filesystem::remove_all(dir);
+    kt_cleanup_prefix("selftest_kt_fmopen");
+}
+
+// sqp with ++opt_objective_function naming a prior info equation that leaves out some dec
+// vars (here x3).  the coefficients come only from the equation's terms (SQP.cpp:862), and the
+// gradient and objective loops look up every dec var with .at() (SQP.cpp:3233, 3254, 2329,
+// 3321), so the first gradient throws a bare 'map::at' with nothing saying which dec var
+// is missing.  a dec var not in the equation has a coefficient of 0
+static void test_sqp_pi_objective_subset()
+{
+    cout << "[sqp: a prior info objective that leaves out a dec var]" << endl;
+    string name = "selftest_kt_sqppi";
+    kt_write_pst(name, { "x1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "x2 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "x3 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" }, {},
+        { "o1 100.0 1.0 l_c" }, { "l_c", "pig" },
+        { "objpi 1.0 * x1 + 2.0 * x2 = 0.0 1.0 pig" },
+        { "++opt_objective_function(objpi)", "++opt_direction(min)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("X1") + pars.get_rec("X2") + pars.get_rec("X3"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup", err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = 1;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::SQP, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        SeqQuadProgram sqp(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        sqp.initialize();
+        where = "the first iteration";
+        sqp.iterate_2_solution();
+        where = "";
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    if (where == "startup")
+    {
+        // say why the inputs were turned down, from the rec file
+        ifstream fin(name + ".rec");
+        string line;
+        while (getline(fin, line))
+            if (line.find("error") != string::npos)
+                err += " | " + line;
+    }
+    CHK(where.empty(), "sqp with a prior info objective that leaves out x3 should run (x3's coefficient is 0), it threw during " +
+        where + ": '" + err + "' (SQP.cpp:3233)");
+    kt_cleanup_prefix(name);
+}
+
 // the multimodal solve pairs weight ensemble rows with realizations by position.  a weights
 // csv with its rows in a different order from the par/obs ensembles is kept in the file's
 // order, so each realization's local solve uses another realization's weights.  the upgrade
@@ -9197,6 +9803,519 @@ static void test_multimodal_weight_rows()
 }
 
 
+// pestpp-glm /r while the upgrade (lambda) runs are going: the rst file ends with
+// 'upgrade_model_runs_built', so the restart is RESUME_UPGRADE_RUNS and iteration_upgrd()
+// takes its restart branch.  that branch reloads the base run from the rnu file but never
+// counts the lambda runs, so num_lamb_runs stays 0, the loop over the lambda runs reads
+// nothing and every restart throws 'all upgrade runs failed'.  the first session here is a
+// real glm iteration whose model stops on the first upgrade run (like a killed pestpp-glm),
+// the second is the restart, driven the way pest++.cpp does it.  model: o1 = p1, o2 = p2
+static void test_glm_restart_upgrade_runs()
+{
+    cout << "[glm restart during the upgrade runs finishes the iteration]" << endl;
+    string name = "selftest_kt_glmrstupg";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 2 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "p1 none relative 1.0 -100.0 100.0 pg 1.0 0.0 1" << endl
+          << "p2 none relative 2.0 -100.0 100.0 pg 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "og" << endl
+          << "* observation data" << endl
+          << "o1 0.0 1.0 og" << endl
+          << "o2 0.0 1.0 og" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+    }
+    // the jacobian is 3 model runs (base + one per par); stop_after makes the model throw on
+    // the next one, the first upgrade run, which leaves the upgrade runs outstanding in the rnu
+    int n_model_calls = 0;
+    int stop_after = 3;
+    auto model = [&n_model_calls, &stop_after](Parameters& pars, Observations& obs)
+    {
+        if ((stop_after > 0) && (n_model_calls >= stop_after))
+            throw runtime_error("selftest: model stopped during the upgrade runs");
+        n_model_calls++;
+        obs.update_rec("O1", pars.get_rec("P1"));
+        obs.update_rec("O2", pars.get_rec("P2"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "first session";
+    bool first_stopped = false;
+    try
+    {
+        // first session: a normal start, stopped on the first upgrade run
+        {
+            ofstream flog(name + "_perf.log");
+            PerformanceLog pfm(flog);
+            FileManager fm(name);
+            fm.open_default_files(false);
+            ofstream& frec = fm.rec_ofstream();
+            Pest p;
+            {
+                ifstream fin(name + ".pst");
+                p.process_ctl_file(fin, name + ".pst", frec);
+            }
+            p.check_inputs(frec);
+            OutputFileWriter ofw(fm, p);
+            p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::GLM, frec);
+            InProcessRunManager rm(name + ".rns", model);
+            RestartController rc;
+            rc.get_restart_option() = RestartController::RestartOption::NONE;
+            GLM glm(p, fm, ofw, &pfm, &rm, &rc, false, true);
+            glm.initialize();
+            try
+            {
+                glm.solve_iteration();
+            }
+            catch (exception& e)
+            {
+                first_stopped = string(e.what()).find("model stopped during the upgrade runs") != string::npos;
+            }
+            fm.close_file("rst");
+            fm.close_file("rec");
+        }
+
+        // second session: /r, the way pest++.cpp restarts
+        where = "restart";
+        stop_after = 0;
+        n_model_calls = 0;
+        {
+            FileManager fm(name);
+            RestartController rc;
+            {
+                ifstream& fin_rst = fm.open_ifile_ext("rst");
+                rc.process_rst_file(fin_rst);
+                fm.close_file("rst");
+            }
+            bool on_upgrade_path = rc.get_restart_option() == RestartController::RestartOption::RESUME_UPGRADE_RUNS;
+            fm.open_default_files(true);
+            ofstream& frec = fm.rec_ofstream();
+            ofstream flog(name + "_rst_perf.log");
+            PerformanceLog pfm(flog);
+            Pest p;
+            {
+                ifstream fin(name + ".pst");
+                p.process_ctl_file(fin, name + ".pst", frec);
+            }
+            p.check_inputs(frec);
+            OutputFileWriter ofw(fm, p, true);
+            p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::GLM, frec);
+            InProcessRunManager rm(name + ".rns", model);
+            GLM glm(p, fm, ofw, &pfm, &rm, &rc, true, true);
+            glm.initialize();
+            string err;
+            try
+            {
+                glm.solve_iteration();
+            }
+            catch (exception& e)
+            {
+                err = e.what();
+            }
+            int n_upgrade_runs = n_model_calls;
+            int iter = glm.get_iteration_number();
+            fm.close_file("rst");
+            fm.close_file("rec");
+
+            cout.rdbuf(old);
+            CHK(first_stopped, "the first glm session should stop on its first upgrade run (the model throws there)");
+            CHK(on_upgrade_path, "the rst file left by a glm stopped during the upgrade runs should give "
+                "RESUME_UPGRADE_RUNS (RestartController.cpp:181)");
+            CHK(n_upgrade_runs > 0, "the restart should run the outstanding upgrade runs, ran " +
+                to_string(n_upgrade_runs));
+            CHK(err.empty(), "a glm restart during the upgrade runs should finish the iteration, it threw: " + err +
+                " - the restart branch never counts the lambda runs, so num_lamb_runs stays 0 and no "
+                "lambda run is read (SVDSolver.cpp:1386, 1892, 2005)");
+            CHK(err.empty() && iter == 1, "after the restarted iteration finishes the iteration count should be 1, got " +
+                to_string(iter));
+            cout.rdbuf(cap.rdbuf());
+        }
+    }
+    catch (exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "glm restart test threw during " + where + ": " + e.what());
+    }
+    cout.rdbuf(old);
+    // the glm writes a lot of files under the case name - remove all of them
+    std::error_code ec;
+    vector<string> to_remove;
+    for (auto& entry : std::filesystem::directory_iterator(".", ec))
+    {
+        string fname = entry.path().filename().string();
+        if (fname.rfind(name, 0) == 0)
+            to_remove.push_back(fname);
+    }
+    for (auto& f : to_remove)
+        std::filesystem::remove(f, ec);
+}
+
+
+
+// ies_center_on names a realization, but that realization can be dropped during the run
+// (its model run fails, it passes ies_bad_phi, reinflation truncation).  the center_on
+// realization is only checked at initialize; the localized solve falls back to the mean
+// when it is gone, but the nonlocalized solve throws.  here the base run succeeds for the
+// prior and fails for every upgrade after that, so base is dropped in iteration 1 and the
+// iteration 2 solve has no base to center on
+static void test_center_on_real_dropped()
+{
+    cout << "[ies_center_on realization dropped after a failed run]" << endl;
+    string name = "selftest_kt_ctrfail";
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 1.0 og", "o2 0.6 1.0 og", "o3 0.9 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(10)", "++ies_center_on(base)", "++ies_num_threads(1)",
+          "++ies_lambda_mults(1.0)", "++lambda_scale_fac(1.0)" });
+    // the in-process run manager, but the base realization's run fails after its first run
+    struct FailBaseRunManager : public InProcessRunManager
+    {
+        int base_runs = 0;
+        int base_fails = 0;
+        using InProcessRunManager::InProcessRunManager;
+        void run() override
+        {
+            const vector<string>& obs_names = file_stor.get_obs_name_vec();
+            int n = 0;
+            for (int id : get_outstanding_run_ids())
+            {
+                int status;
+                string info;
+                double val;
+                file_stor.get_info(id, status, info, val);
+                // realization names are upper case in the run info
+                if (info.find("realization:BASE") != string::npos)
+                {
+                    base_runs++;
+                    if (base_runs > 1)
+                    {
+                        base_fails++;
+                        update_run_failed(id);
+                        n++;
+                        continue;
+                    }
+                }
+                Parameters pars;
+                file_stor.get_parameters(id, pars);
+                Observations obs;
+                obs.insert(obs_names, vector<double>(obs_names.size(), 0.0));
+                model(pars, obs);
+                file_stor.update_run(id, pars, obs);
+                n++;
+            }
+            total_runs += n;
+        }
+    };
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    int base_fails = 0;
+    bool base_gone = false;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = 2;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        FailBaseRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        IesSolveProbe ies(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        ies.initialize();
+        where = "iterate_2_solution";
+        ies.iterate_2_solution();
+        base_fails = rm.base_fails;
+        vector<string> rn = ies.pars().get_real_names();
+        base_gone = find(rn.begin(), rn.end(), "BASE") == rn.end();
+        where = "finalize";
+        ies.finalize();
+        cout.rdbuf(old);
+        CHK(base_fails > 0 && base_gone, "the base run failed (" + to_string(base_fails) +
+            " times) and base was dropped from the par ensemble");
+        CHK(true, "ies with ies_center_on(base) carried on after the base run failed");
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, string("ies with ies_center_on(base) should carry on (center on the mean, like the ") +
+            "localized solve does) when the base realization is dropped after a failed run, it threw during " +
+            where + ": " + e.what() + " (EnsembleMethodUtils.cpp:1086, only checked at init :5821)");
+    }
+    kt_cleanup_prefix(name);
+}
+
+
+// sqp with sqp_use_ensemble_approx_hessian in seek_ies mode: hessian_update_bfgs calls
+// calc_objective_hessian, which returns an empty Covariance only when it fails.  the code
+// takes empty as success and non-empty as failure, and never puts the result in hessian, so
+// a good ensemble hessian is thrown away for identity under a "failed" message
+static void test_sqp_seek_ies_ensemble_hessian()
+{
+    cout << "[sqp: ensemble hessian in seek_ies mode is used, not replaced with identity]" << endl;
+    string name = "selftest_sqp_seekies_hess";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "3 2 1 0 2" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "dv absolute 0.1 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x1 none relative 1.0 0.0 10.0 dv 1.0 0.0 1" << endl
+          << "x2 none relative 2.0 0.0 10.0 dv 1.0 0.0 1" << endl
+          << "x3 none relative 3.0 0.0 10.0 dv 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "obgnme" << endl
+          << "l_c" << endl
+          << "* observation data" << endl
+          << "obj 0.0 0.0 obgnme" << endl
+          << "o2 100.0 1.0 l_c" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++opt_dec_var_groups(dv)" << endl
+          << "++opt_obj_func(obj)" << endl
+          << "++opt_direction(min)" << endl
+          << "++sqp_num_reals(10)" << endl
+          << "++sqp_use_ensemble_approx_hessian(true)" << endl
+          << "++random_seed(42)" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2"), x3 = pars.get_rec("X3");
+        obs.update_rec("OBJ", (x1 - 1.0) * (x1 - 1.0) + 2.0 * (x2 - 3.0) * (x2 - 3.0) + (x3 - 2.0) * (x3 - 2.0) + x1 * x2);
+        obs.update_rec("O2", x1 + x2 + x3);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string err;
+    Eigen::MatrixXd expected, got;
+    bool ran = false;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        SeqQuadProgram sqp(p, fm, ofw, &pfm, &rm);
+        sqp.initialize();
+
+        // the ensemble hessian calc_objective_hessian makes for this dv ensemble
+        Covariance good = sqp.calc_objective_hessian();
+        if (good.get_col_names().empty())
+            throw runtime_error("calc_objective_hessian failed on the test ensemble");
+        expected = good.e_ptr()->toDense();
+
+        // start from something that is neither identity nor the ensemble hessian
+        int n = expected.rows();
+        Eigen::SparseMatrix<double> h(n, n);
+        h.setIdentity();
+        h *= 5.0;
+        sqp.*sqp_private(SqpHessian()) = Covariance(good.get_col_names(), h);
+
+        // seek_ies mode, and a step and gradient change big enough to get past the
+        // "too small" check at the top of hessian_update_bfgs
+        sqp.*sqp_private(SqpSeekIes()) = true;
+        Eigen::VectorXd s_k = Eigen::VectorXd::Constant(n, 0.5);
+        Eigen::VectorXd y_k = Eigen::VectorXd::Constant(n, 1.0);
+        (sqp.*sqp_private(SqpBfgs()))(s_k, y_k, sqp.*sqp_private(SqpHessian()));
+        got = (sqp.*sqp_private(SqpHessian())).e_ptr()->toDense();
+        ran = true;
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    string rec;
+    {
+        ifstream fin(name + ".rec");
+        stringstream ss;
+        ss << fin.rdbuf();
+        rec = ss.str();
+    }
+    kt_cleanup_prefix(name);
+    // when setup throws, pull the error lines out of the rec so the log says why
+    if (!ran)
+    {
+        istringstream in(rec);
+        string ln;
+        while (getline(in, ln))
+            if (ln.find("rror") != string::npos)
+                err += " | " + ln;
+    }
+
+    CHK(ran, "sqp setup and hessian_update_bfgs in seek_ies mode should run, it threw: " + err);
+    if (!ran)
+        return;
+    bool is_ident = got.isApprox(Eigen::MatrixXd::Identity(got.rows(), got.cols()));
+    bool is_good = (got.rows() == expected.rows()) && got.isApprox(expected, 1.0e-10);
+    stringstream ss;
+    ss << "got diagonal " << got.diagonal().transpose() << ", ensemble hessian diagonal " << expected.diagonal().transpose();
+    CHK(is_good, "in seek_ies mode with sqp_use_ensemble_approx_hessian a good ensemble hessian should become the hessian, "
+        + string(is_ident ? "the hessian was reset to identity" : "the hessian is something else") + ": " + ss.str()
+        + " (SQP.cpp:2415-2437)");
+    CHK(rec.find("Hessian approximation failed, falling back to identity") == string::npos,
+        "a good ensemble hessian should not be reported as failed in the rec file, it says 'Hessian approximation failed, falling back to identity' (SQP.cpp:2425)");
+}
+
+
+// opt with ++base_jacobian, ++hotstart_resfile and stack-based chances: the hotstart branch
+// queues the stack runs but never runs them, then goes straight to reading them, so every
+// stack run counts as failed and opt stops with "all stack runs failed" without the model
+// ever being run.  the else branch (no res file) runs the batch first.  one dec var x1, one
+// stack par u1, o1 = x1 + u1 <= 10, risk 0.95, a stack of 5
+static void test_opt_hotstart_stack_runs()
+{
+    cout << "[opt: hotstart res file with stack chances reads stack runs that were never run]" << endl;
+    string name = "selftest_kt_opthot";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 1 2 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg absolute 0.1 0.0 switch 2.0 parabolic" << endl
+          << "pu absolute 0.1 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" << endl
+          << "u1 none relative 1.0 0.5 1.5 pu 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "l_c" << endl
+          << "* observation data" << endl
+          << "o1 10.0 1.0 l_c" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++opt_dec_var_groups(pg)" << endl
+          << "++opt_risk(0.95)" << endl
+          << "++opt_stack_size(5)" << endl
+          << "++base_jacobian(" << name << ".base.jcb)" << endl
+          << "++hotstart_resfile(" << name << ".base.res)" << endl;
+    }
+    {
+        // d o1 / d x1 = 1
+        Eigen::SparseMatrix<double> m(1, 1);
+        m.insert(0, 0) = 1.0;
+        pest_utils::save_binary(name + ".base.jcb", vector<string>{ "O1" }, vector<string>{ "X1" }, m);
+    }
+    {
+        ofstream f(name + ".base.res");
+        f << "name group measured modelled residual weight" << endl
+          << "o1 l_c 10.0 1.5 8.5 1.0" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("X1") + pars.get_rec("U1"));
+    };
+    string err;
+    int n_runs = -1;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        fm.open_ofile_ext("rst");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        Covariance parcov;
+        // left alone if the iteration throws, as in test_opt_ext_var_column_order
+        sequentialLP* slp = new sequentialLP(p, &rm, parcov, &fm, ofw, pfm);
+        try
+        {
+            slp->solve_iteration();
+        }
+        catch (const exception& e)
+        {
+            err = e.what();
+        }
+        n_runs = rm.get_total_runs();
+        if (err.empty())
+            delete slp;
+        fm.close_file("rst");
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        err = string("setup threw: ") + e.what();
+    }
+    cout.rdbuf(old);
+    kt_remove_prefix(name);
+    CHK(err.empty() && (n_runs >= 5),
+        "opt hotstart with stack chances should make the 5 stack runs before reading them, it made " +
+        to_string(n_runs) + " model runs and stopped with: " + (err.empty() ? string("(no error)") : err) +
+        " (sequential_lp.cpp:1278, 1303)");
+}
+
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -9303,6 +10422,12 @@ int main()
     run_test(test_serial_stopped_run, "test_serial_stopped_run");
 #endif
     run_test(test_panther_stop_batch_cleared, "test_panther_stop_batch_cleared");
+#ifndef _WIN32
+    run_test(test_panther_missed_pings, "test_panther_missed_pings");
+    run_test(test_panther_drop_after_missed_pings, "test_panther_drop_after_missed_pings");
+    run_test(test_panther_partial_message, "test_panther_partial_message");
+    run_test(test_serial_wait_cpu, "test_serial_wait_cpu");
+#endif
     run_test(test_secondary_marker_after_line_advance, "test_secondary_marker_after_line_advance");
     run_test(test_csv_dup_real_names, "test_csv_dup_real_names");
     run_test(test_csv_by_vars_unknown_row, "test_csv_by_vars_unknown_row");
@@ -9317,7 +10442,18 @@ int main()
     run_test(test_morris_step_direction, "test_morris_step_direction");
     run_test(test_da_weight_table_noise, "test_da_weight_table_noise");
     run_test(test_center_on_dropped_weights, "test_center_on_dropped_weights");
+    run_test(test_mda_localizer_full_solution, "test_mda_localizer_full_solution");
     run_test(test_multimodal_weight_rows, "test_multimodal_weight_rows");
+#ifndef _WIN32
+    run_test(test_matrix_del_rows, "test_matrix_del_rows");
+#endif
+    run_test(test_double_is_invalid, "test_double_is_invalid");
+    run_test(test_filemanager_failed_open, "test_filemanager_failed_open");
+    run_test(test_sqp_pi_objective_subset, "test_sqp_pi_objective_subset");
+    run_test(test_opt_hotstart_stack_runs, "test_opt_hotstart_stack_runs");
+    run_test(test_glm_restart_upgrade_runs, "test_glm_restart_upgrade_runs");
+    run_test(test_center_on_real_dropped, "test_center_on_real_dropped");
+    run_test(test_sqp_seek_ies_ensemble_hessian, "test_sqp_seek_ies_ensemble_hessian");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;
