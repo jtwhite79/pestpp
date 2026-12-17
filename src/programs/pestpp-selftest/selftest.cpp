@@ -14367,6 +14367,1244 @@ static void test_rev_ens_append_rows_col_order()
     kt_cleanup(name);
 }
 
+// ---- sqp problems from the code review -------------------------------------------------
+// each of these checks the textbook (nocedal and wright) behaviour and fails on the code
+// as it stands.  the kkt solvers, the trust region solvers and the bfgs update are private,
+// so more tags for the SqpPrivate trick above
+struct SqpDvNames { typedef vector<string> SeqQuadProgram::* type; friend type sqp_private(SqpDvNames); };
+struct SqpIter { typedef int SeqQuadProgram::* type; friend type sqp_private(SqpIter); };
+struct SqpStepK { typedef Eigen::VectorXd SeqQuadProgram::* type; friend type sqp_private(SqpStepK); };
+struct SqpSearchDEn { typedef map<string, Eigen::VectorXd> SeqQuadProgram::* type; friend type sqp_private(SqpSearchDEn); };
+struct SqpCnamesEn { typedef map<string, vector<string>> SeqQuadProgram::* type; friend type sqp_private(SqpCnamesEn); };
+struct SqpCurDv { typedef Parameters SeqQuadProgram::* type; friend type sqp_private(SqpCurDv); };
+struct SqpPrevDv { typedef Parameters SeqQuadProgram::* type; friend type sqp_private(SqpPrevDv); };
+struct SqpGoodSearch { typedef bool SeqQuadProgram::* type; friend type sqp_private(SqpGoodSearch); };
+struct SqpKktNull { typedef pair<Eigen::VectorXd, Eigen::VectorXd> (SeqQuadProgram::* type)(const Eigen::MatrixXd&, Eigen::MatrixXd&, Eigen::VectorXd&, Eigen::VectorXd&, vector<string>*); friend type sqp_private(SqpKktNull); };
+struct SqpKktDirect { typedef pair<Eigen::VectorXd, Eigen::VectorXd> (SeqQuadProgram::* type)(const Eigen::MatrixXd&, Eigen::MatrixXd&, Eigen::VectorXd&, Eigen::VectorXd&, vector<string>*); friend type sqp_private(SqpKktDirect); };
+struct SqpDogleg { typedef Eigen::VectorXd (SeqQuadProgram::* type)(const Eigen::MatrixXd&, const Eigen::VectorXd&, double); friend type sqp_private(SqpDogleg); };
+struct SqpConTr { typedef Eigen::VectorXd (SeqQuadProgram::* type)(const Eigen::MatrixXd&, const Eigen::VectorXd&, const Eigen::MatrixXd&, double); friend type sqp_private(SqpConTr); };
+template struct SqpPrivate<SqpDvNames, &SeqQuadProgram::dv_names>;
+template struct SqpPrivate<SqpIter, &SeqQuadProgram::iter>;
+template struct SqpPrivate<SqpStepK, &SeqQuadProgram::step_k>;
+template struct SqpPrivate<SqpSearchDEn, &SeqQuadProgram::search_d_en>;
+template struct SqpPrivate<SqpCnamesEn, &SeqQuadProgram::cnames_en>;
+template struct SqpPrivate<SqpCurDv, &SeqQuadProgram::current_ctl_dv_values>;
+template struct SqpPrivate<SqpPrevDv, &SeqQuadProgram::prev_ctl_dv_values>;
+template struct SqpPrivate<SqpGoodSearch, &SeqQuadProgram::is_good_search>;
+template struct SqpPrivate<SqpKktNull, &SeqQuadProgram::_kkt_null_space>;
+template struct SqpPrivate<SqpKktDirect, &SeqQuadProgram::_kkt_direct>;
+template struct SqpPrivate<SqpDogleg, &SeqQuadProgram::solve_trust_region_subproblem_dogleg>;
+template struct SqpPrivate<SqpConTr, &SeqQuadProgram::solve_constrained_trust_region_step>;
+
+static string rev_vec(const Eigen::VectorXd& v)
+{
+    stringstream ss;
+    ss << "(" << setprecision(8);
+    for (int i = 0; i < v.size(); i++)
+        ss << (i ? ", " : "") << v[i];
+    ss << ")";
+    return ss.str();
+}
+
+// an sqp object that has not been initialized, with ndv dec vars x1..xn and an identity
+// hessian, for calling the private solvers on small hand-made matrices.  no runs are made
+struct RevSqpUnit
+{
+    string name;
+    ofstream flog;
+    PerformanceLog pfm;
+    FileManager fm;
+    Pest p;
+    unique_ptr<OutputFileWriter> ofw;
+    unique_ptr<SeqQuadProgram> sqp;
+    RevSqpUnit(const string& _name, int ndv) : name(_name), flog(_name + "_perf.log"), pfm(flog), fm(_name)
+    {
+        vector<string> par_lines, dvn;
+        for (int i = 0; i < ndv; i++)
+        {
+            par_lines.push_back("x" + to_string(i + 1) + " none relative 1.0 -10.0 10.0 pg 1.0 0.0 1");
+            dvn.push_back("X" + to_string(i + 1));
+        }
+        kt_write_pst(name, par_lines, {}, { "o1 0.0 0.0 obgnme" }, { "obgnme" }, {});
+        ofstream& frec = fm.open_ofile_ext("rec");
+        kt_load(p, name, frec);
+        ofw.reset(new OutputFileWriter(fm, p));
+        sqp.reset(new SeqQuadProgram(p, fm, *ofw, &pfm, nullptr));
+        (*sqp).*sqp_private(SqpDvNames()) = dvn;
+        (*sqp).*sqp_private(SqpIter()) = 5;
+        set_hessian(Eigen::MatrixXd::Identity(ndv, ndv));
+    }
+    void set_hessian(const Eigen::MatrixXd& h)
+    {
+        (*sqp).*sqp_private(SqpHessian()) = Covariance((*sqp).*sqp_private(SqpDvNames()), h.sparseView());
+    }
+    Eigen::MatrixXd get_hessian()
+    {
+        return ((*sqp).*sqp_private(SqpHessian())).e_ptr()->toDense();
+    }
+    pair<Eigen::VectorXd, Eigen::VectorXd> kkt(bool null_space, const Eigen::MatrixXd& G, Eigen::MatrixXd A, Eigen::VectorXd c, Eigen::VectorXd g)
+    {
+        vector<string> cn;
+        for (int i = 0; i < A.rows(); i++)
+            cn.push_back("C" + to_string(i + 1));
+        if (null_space)
+            return ((*sqp).*sqp_private(SqpKktNull()))(G, A, c, g, &cn);
+        return ((*sqp).*sqp_private(SqpKktDirect()))(G, A, c, g, &cn);
+    }
+};
+
+// runs fn with cout captured, and hands back what it threw (empty for nothing)
+static string rev_guard(const string& name, std::function<void()> fn)
+{
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string err;
+    try { fn(); }
+    catch (const exception& e) { err = string("threw: ") + e.what(); }
+    catch (...) { err = "threw something that is not a std::exception"; }
+    cout.rdbuf(old);
+    kt_cleanup_prefix(name);
+    return err;
+}
+
+// a whole sqp run with the model in the test: obj is the objective obs, o2 is a constraint
+// obs the model should keep far from its limit of 1000 unless the test wants it active
+struct RevSqpRun
+{
+    bool ran = false;
+    string err, rec;
+    int n_iter = 0;
+    Eigen::MatrixXd hess;
+    Eigen::VectorXd step_k, sd_base, x_cur, x_prev;
+    vector<string> cn_base;
+    bool good_search = false;
+};
+
+static RevSqpRun rev_sqp_run(const string& name, const vector<string>& par_lines, const vector<string>& pi_lines,
+    const vector<string>& extra_groups, vector<string> opts, std::function<void(Parameters&, Observations&)> model, int niter)
+{
+    RevSqpRun r;
+    vector<string> groups = { "obgnme", "l_c" };
+    groups.insert(groups.end(), extra_groups.begin(), extra_groups.end());
+    opts.push_back("++opt_obj_func(obj)");
+    opts.push_back("++sqp_num_reals(10)");
+    opts.push_back("++random_seed(42)");
+    kt_write_pst(name, par_lines, {}, { "obj 0.0 0.0 obgnme", "o2 1000.0 1.0 l_c" }, groups, pi_lines, opts);
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = niter;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::SQP, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        SeqQuadProgram sqp(p, fm, ofw, &pfm, &rm);
+        sqp.initialize();
+        for (int i = 0; i < niter; i++)
+        {
+            bool accept = false;
+            bool keep_going = sqp.solve_iteration(accept);
+            r.n_iter++;
+            if (!keep_going)
+                break;
+        }
+        vector<string> dvn = sqp.*sqp_private(SqpDvNames());
+        r.hess = (sqp.*sqp_private(SqpHessian())).e_ptr()->toDense();
+        r.step_k = sqp.*sqp_private(SqpStepK());
+        r.x_cur = (sqp.*sqp_private(SqpCurDv())).get_data_eigen_vec(dvn);
+        r.x_prev = (sqp.*sqp_private(SqpPrevDv())).get_data_eigen_vec(dvn);
+        r.good_search = sqp.*sqp_private(SqpGoodSearch());
+        auto& sd = sqp.*sqp_private(SqpSearchDEn());
+        if (sd.find(BASE_REAL_NAME) != sd.end())
+            r.sd_base = sd.at(BASE_REAL_NAME);
+        auto& cn = sqp.*sqp_private(SqpCnamesEn());
+        if (cn.find(BASE_REAL_NAME) != cn.end())
+            r.cn_base = cn.at(BASE_REAL_NAME);
+        r.ran = true;
+    }
+    catch (const exception& e)
+    {
+        r.err = e.what();
+    }
+    cout.rdbuf(old);
+    {
+        ifstream fin(name + ".rec");
+        stringstream ss;
+        ss << fin.rdbuf();
+        r.rec = ss.str();
+    }
+    if (!r.ran)
+    {
+        istringstream in(r.rec);
+        string ln;
+        while (getline(in, ln))
+            if (ln.find("rror") != string::npos)
+                r.err += " | " + ln;
+    }
+    kt_cleanup_prefix(name);
+    return r;
+}
+
+// finding 1: a maximise run should step uphill.  the objective is the linear obs 2*x1, so
+// the gradient is 2 whatever the ensemble looks like, and the search direction for the
+// base realization has to be positive
+static void test_rev_sqp_maximize_direction()
+{
+    cout << "[rev sqp 1: maximise should give an ascent search direction]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("OBJ", 2.0 * pars.get_rec("X1"));
+        obs.update_rec("O2", 0.0);
+    };
+    RevSqpRun r = rev_sqp_run("selftest_rev_sqp_max", { "x1 none relative 5.0 0.0 10.0 pg 1.0 0.0 1" }, {}, {},
+        { "++opt_direction(max)" }, model, 1);
+    CHK(r.ran, "maximise run of obj = 2*x1 should run, it threw: " + r.err);
+    if (!r.ran)
+        return;
+    CHK(r.sd_base.size() == 1, "the base realization should have a search direction");
+    if (r.sd_base.size() != 1)
+        return;
+    double p_dot_g = r.sd_base[0] * 2.0;
+    stringstream ss;
+    ss << "maximising obj = 2*x1 (gradient 2, hessian I): search direction for the base realization is " << r.sd_base[0]
+       << ", p.g = " << p_dot_g << ", should be > 0 (uphill) (SQP.cpp:4930-4945)";
+    CHK(p_dot_g > 0.0, ss.str());
+    stringstream ss2;
+    ss2 << "maximising obj = 2*x1 from x1 = 5 (bounds 0 to 10): x1 after one iteration is " << r.x_cur[0] << ", should not be below 5";
+    CHK(r.x_cur[0] >= 5.0 - 1.0e-10, ss2.str());
+}
+
+// finding 2: two working constraints that are not at right angles, so A*Y is not symmetric.
+// the range space step has to put every row on its constraint (|A p| = |c|, sign left to
+// finding 3) and the multipliers have to satisfy A^T lm = g + G p
+static void test_rev_sqp_null_space_two_constraints()
+{
+    cout << "[rev sqp 2: null space solve with two working constraints]" << endl;
+    string name = "selftest_rev_sqp_ns2";
+    Eigen::MatrixXd A(2, 3), G = Eigen::MatrixXd::Identity(3, 3);
+    A << 1.0, 0.0, 0.0,
+         0.6, 0.8, 0.0;
+    Eigen::VectorXd c(2), g(3), p, lm;
+    c << 1.0, 1.0;
+    g << 1.0, 2.0, 0.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 3);
+        auto x = u.kkt(true, G, A, c, g);
+        p = x.first;
+        lm = x.second;
+    });
+    CHK(err.empty(), "_kkt_null_space with two working constraints should run, it " + err);
+    if (!err.empty())
+        return;
+    Eigen::VectorXd Ap = A * p;
+    CHK((Ap.cwiseAbs() - c.cwiseAbs()).norm() < 1.0e-8,
+        "null space solve, A = [[1,0,0],[0.6,0.8,0]], c = (1,1): A p is " + rev_vec(Ap) +
+        ", each row should be 1 in size (SQP.cpp:3528-3541, LDLT on A*Y which is not symmetric)");
+    Eigen::VectorXd lhs = A.transpose() * lm, rhs = g + G * p;
+    CHK(lm.size() == 2 && (lhs - rhs).norm() < 1.0e-8,
+        "null space solve, same case: A^T lm is " + rev_vec(lhs) + " but g + G p is " + rev_vec(rhs) +
+        " (lm = " + rev_vec(lm) + ") (SQP.cpp:3657-3667)");
+}
+
+// finding 3: constraints are held as c(x) >= 0 with A its gradient (calc_search_direction_vector
+// flips less_than rows and their residuals), so the step has to satisfy A p = -c (n&w 18.9).
+// c = -0.05 means the constraint is violated by 0.05 and the step should move 0.05 back in
+static void test_rev_sqp_null_space_range_sign()
+{
+    cout << "[rev sqp 3: null space range step sign]" << endl;
+    string name = "selftest_rev_sqp_nssign";
+    Eigen::MatrixXd A(1, 2), G = Eigen::MatrixXd::Identity(2, 2);
+    A << 1.0, 0.0;
+    Eigen::VectorXd c(1), g(2), p_null, p_direct;
+    c << -0.05;
+    g << 0.95, 0.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        p_null = u.kkt(true, G, A, c, g).first;
+        p_direct = u.kkt(false, G, A, c, g).first;
+    });
+    CHK(err.empty(), "_kkt_null_space and _kkt_direct with one constraint should run, it " + err);
+    if (!err.empty())
+        return;
+    stringstream ss;
+    ss << setprecision(8) << "null space solve, A = [1 0], c = -0.05: A p is " << (A * p_null)[0]
+       << ", should be -c = 0.05 (SQP.cpp:3534 solves (A Y) p_y = +c)";
+    CHK(abs((A * p_null)[0] - 0.05) < 1.0e-8, ss.str());
+    CHK((p_null - p_direct).norm() < 1.0e-8,
+        "the null space and direct solves of the same problem should give the same step: null space " +
+        rev_vec(p_null) + ", direct " + rev_vec(p_direct) + " (SQP.cpp:3534 vs 3729)");
+}
+
+// finding 4: with c(x) >= 0 the multipliers satisfy A^T lm = g + G p and are >= 0 when the
+// constraint should stay (n&w 16.5, 18.9).  reduce_working_set drops the most negative one.
+// here the objective pushes straight into the constraint, so lm is +1 and it should stay
+static void test_rev_sqp_direct_multiplier_sign()
+{
+    cout << "[rev sqp 4: direct solve multiplier sign]" << endl;
+    string name = "selftest_rev_sqp_dirlm";
+    Eigen::MatrixXd A(1, 2), G = Eigen::MatrixXd::Identity(2, 2);
+    A << 1.0, 0.0;
+    Eigen::VectorXd c(1), g(2), lm_null, lm_direct, p_direct;
+    c << 0.0;
+    g << 1.0, 0.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        lm_null = u.kkt(true, G, A, c, g).second;
+        auto x = u.kkt(false, G, A, c, g);
+        p_direct = x.first;
+        lm_direct = x.second;
+    });
+    CHK(err.empty(), "_kkt_null_space and _kkt_direct with one constraint should run, it " + err);
+    if (!err.empty())
+        return;
+    CHK(lm_direct.size() == 1 && abs(lm_direct[0] - 1.0) < 1.0e-8,
+        "direct solve, G = I, A = [1 0], c = 0, g = (1,0): lm is " + rev_vec(lm_direct) +
+        ", should be +1 so that A^T lm = g + G p (step " + rev_vec(p_direct) + ") (SQP.cpp:3721-3749)");
+    CHK(lm_direct.size() == lm_null.size() && (lm_direct - lm_null).norm() < 1.0e-8,
+        "the null space and direct solves of the same problem should give the same multipliers: null space " +
+        rev_vec(lm_null) + ", direct " + rev_vec(lm_direct));
+}
+
+// finding 5: the first bfgs update scales the starting hessian.  for the hessian B (not its
+// inverse) the factor is y.y / s.y (n&w 6.20 is s.y / y.y for the inverse).  s = (0.1,0),
+// y = (10,0) says the curvature is 100, so the direction the update cannot see should get 100.
+// (the reviewer's s = (0.01,0), y = (1,0) is skipped by the code as 's^T H s too small',
+// because of the same wrong scale)
+static void test_rev_sqp_bfgs_initial_scale()
+{
+    cout << "[rev sqp 5: bfgs first update scaling]" << endl;
+    string name = "selftest_rev_sqp_bfgsscale";
+    Eigen::MatrixXd B;
+    bool updated = false;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        Eigen::VectorXd s(2), y(2);
+        s << 0.1, 0.0;
+        y << 10.0, 0.0;
+        updated = ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+        B = u.get_hessian();
+    });
+    CHK(err.empty() && updated, "hessian_update_bfgs from identity with s = (0.1,0), y = (10,0) should update, it " +
+        (err.empty() ? string("skipped the update") : err));
+    if (!err.empty() || !updated)
+        return;
+    stringstream ss;
+    ss << setprecision(8) << "bfgs from B = I with s = (0.1,0), y = (10,0): B diagonal is (" << B(0, 0) << ", " << B(1, 1)
+       << "), should be (100, 100): the scale for B is y.y/s.y = 100, the code uses s.y/y.y = 0.01 (SQP.cpp:2484-2496)";
+    CHK(abs(B(0, 0) - 100.0) < 1.0e-6 && abs(B(1, 1) - 100.0) < 1.0e-6, ss.str());
+}
+
+// finding 5, second part: powell damping (n&w procedure 18.2) applies when s.y < 0.2 sBs.
+// B = 2I, s = (1,0), y = (0.1,0): s.y = 0.1 < 0.4, so y is replaced with r where s.r = 0.4,
+// and the updated B has B s = r, so B(0,0) = 0.4
+static void test_rev_sqp_bfgs_powell_damping()
+{
+    cout << "[rev sqp 5b: powell damping threshold]" << endl;
+    string name = "selftest_rev_sqp_bfgsdamp";
+    Eigen::MatrixXd B;
+    bool updated = false;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        u.set_hessian(2.0 * Eigen::MatrixXd::Identity(2, 2));
+        Eigen::VectorXd s(2), y(2);
+        s << 1.0, 0.0;
+        y << 0.1, 0.0;
+        updated = ((*u.sqp).*sqp_private(SqpBfgs()))(s, y, (*u.sqp).*sqp_private(SqpHessian()));
+        B = u.get_hessian();
+    });
+    CHK(err.empty() && updated, "hessian_update_bfgs from 2I with s = (1,0), y = (0.1,0) should update, it " +
+        (err.empty() ? string("skipped the update") : err));
+    if (!err.empty() || !updated)
+        return;
+    stringstream ss;
+    ss << setprecision(8) << "bfgs from B = 2I with s = (1,0), y = (0.1,0): s.y = 0.1 is below 0.2 sBs = 0.4 so the update should be damped to B(0,0) = 0.4, got "
+       << B(0, 0) << " (SQP.cpp:2455 damps only when s.y <= 1e-5 |s||y|)";
+    CHK(abs(B(0, 0) - 0.4) < 1.0e-8, ss.str());
+}
+
+// finding 6: the trust region step with a working constraint should stay on the constraint
+static void test_rev_sqp_constrained_trust_region()
+{
+    cout << "[rev sqp 6: constrained trust region step]" << endl;
+    string name = "selftest_rev_sqp_contr";
+    Eigen::MatrixXd A(1, 2), B = Eigen::MatrixXd::Identity(2, 2);
+    A << 1.0, 0.0;
+    Eigen::VectorXd g(2), p;
+    g << 1.0, 1.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        p = ((*u.sqp).*sqp_private(SqpConTr()))(B, g, A, 10.0);
+    });
+    CHK(err.empty(), "solve_constrained_trust_region_step should run, it " + err);
+    if (!err.empty())
+        return;
+    stringstream ss;
+    ss << setprecision(8) << "trust region step with B = I, g = (1,1), A = [1 0], radius 10: step is " << rev_vec(p)
+       << ", A p is " << (p.size() == 2 ? (A * p)[0] : std::numeric_limits<double>::quiet_NaN())
+       << ", should be 0 with step (0,-1) (SQP.cpp:5564-5580, matrixZ() is not a null space basis)";
+    CHK(p.size() == 2 && abs((A * p)[0]) < 1.0e-8 && abs(p[1] + 1.0) < 1.0e-8, ss.str());
+}
+
+// finding 7: dogleg (n&w 4.16).  the steepest descent minimiser is p_u = -(g.g / g.B.g) g =
+// (-1.98,-1.98), which is outside radius 2, so the answer is the steepest descent direction
+// cut at the radius
+static void test_rev_sqp_dogleg_cauchy()
+{
+    cout << "[rev sqp 7: dogleg cauchy step]" << endl;
+    string name = "selftest_rev_sqp_dogleg";
+    Eigen::MatrixXd B = Eigen::MatrixXd::Zero(2, 2);
+    B(0, 0) = 1.0;
+    B(1, 1) = 0.01;
+    Eigen::VectorXd g(2), p;
+    g << 1.0, 1.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        p = ((*u.sqp).*sqp_private(SqpDogleg()))(B, g, 2.0);
+    });
+    CHK(err.empty(), "solve_trust_region_subproblem_dogleg should run, it " + err);
+    if (!err.empty())
+        return;
+    Eigen::VectorXd want(2);
+    want << -sqrt(2.0), -sqrt(2.0);
+    CHK(p.size() == 2 && (p - want).norm() < 1.0e-5,
+        "dogleg with B = diag(1,0.01), g = (1,1), radius 2: step is " + rev_vec(p) + ", should be " + rev_vec(want) +
+        " (SQP.cpp:4249-4258 uses |g|^3/(radius g.B.g) as the step length along -g)");
+}
+
+// finding 7, second part: the trust region search compares the actual drop in the objective
+// with the predicted one.  with an observation objective both objective values are read from
+// the same obs, so the ratio is always 0 and the radius shrinks on every accepted step
+static void test_rev_sqp_trust_region_rho()
+{
+    cout << "[rev sqp 7b: trust region reduction ratio with an obs objective]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ", (x1 - 3.0) * (x1 - 3.0) + (x2 - 4.0) * (x2 - 4.0));
+        obs.update_rec("O2", 0.0);
+    };
+    RevSqpRun r = rev_sqp_run("selftest_rev_sqp_trrho", { "x1 none relative 8.0 0.0 10.0 pg 1.0 0.0 1",
+        "x2 none relative 8.0 0.0 10.0 pg 1.0 0.0 1" }, {}, {}, { "++sqp_search_method(TR)" }, model, 1);
+    CHK(r.ran, "trust region run should run, it threw: " + r.err);
+    if (!r.ran)
+        return;
+    // the rho the run reported for its accepted step
+    size_t pos = r.rec.find("rho=");
+    CHK(pos != string::npos, "test setup: the trust region run should accept a step and report rho in the rec file");
+    if (pos == string::npos)
+        return;
+    double rho = atof(r.rec.substr(pos + 4, 20).c_str());
+    double f0 = 25.0 + 16.0;
+    double f1 = (r.x_cur[0] - 3.0) * (r.x_cur[0] - 3.0) + (r.x_cur[1] - 4.0) * (r.x_cur[1] - 4.0);
+    stringstream ss;
+    ss << setprecision(8) << "trust region step took the objective from " << f0 << " to " << f1 << " (x = " << rev_vec(r.x_cur)
+       << "), the reported reduction ratio rho is " << rho << ", should not be 0 when the objective changed (SQP.cpp:4200-4201)";
+    CHK(abs(f0 - f1) < 1.0e-10 || rho != 0.0, ss.str());
+}
+
+// finding 8: the null space solve scales each constraint row to unit length, solves, then
+// has to scale the multipliers back.  A = [2 0] is scaled by 0.5, the scaled multiplier is 2,
+// and the multiplier of the real constraint is 2 * 0.5 = 1 (A^T lm = g)
+static void test_rev_sqp_null_space_multiplier_scale()
+{
+    cout << "[rev sqp 8: null space multiplier un-scaling]" << endl;
+    string name = "selftest_rev_sqp_nslm";
+    Eigen::MatrixXd A(1, 2), G = Eigen::MatrixXd::Identity(2, 2);
+    A << 2.0, 0.0;
+    Eigen::VectorXd c(1), g(2), p, lm;
+    c << 0.0;
+    g << 2.0, 0.0;
+    string err = rev_guard(name, [&]()
+    {
+        RevSqpUnit u(name, 2);
+        auto x = u.kkt(true, G, A, c, g);
+        p = x.first;
+        lm = x.second;
+    });
+    CHK(err.empty(), "_kkt_null_space with one constraint should run, it " + err);
+    if (!err.empty())
+        return;
+    CHK(lm.size() == 1 && abs(lm[0] - 1.0) < 1.0e-8,
+        "null space solve, G = I, A = [2 0], c = 0, g = (2,0): lm is " + rev_vec(lm) + ", should be 1 so that A^T lm = g + G p = " +
+        rev_vec(g + G * p) + " (SQP.cpp:3669-3670 divides by the row scale, should multiply)");
+}
+
+// finding 9: the step kept for the bfgs update should be the step that was taken.  the
+// objective pulls x1 far past its upper bound of 2, so the winning candidate is clipped
+static void test_rev_sqp_step_after_bounds()
+{
+    cout << "[rev sqp 9: bfgs step when the candidate is clipped to a bound]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1");
+        obs.update_rec("OBJ", (x1 - 20.0) * (x1 - 20.0));
+        obs.update_rec("O2", 0.0);
+    };
+    RevSqpRun r = rev_sqp_run("selftest_rev_sqp_stepk", { "x1 none relative 1.5 0.0 2.0 pg 1.0 0.0 1" }, {}, {},
+        { "++opt_direction(min)" }, model, 1);
+    CHK(r.ran, "the bounded 1 dec var run should run, it threw: " + r.err);
+    if (!r.ran)
+        return;
+    stringstream s0;
+    s0 << setprecision(8) << "test setup: the first step should be accepted and end on the upper bound of 2, x1 went from "
+       << (r.x_prev.size() ? r.x_prev[0] : -999.0) << " to " << (r.x_cur.size() ? r.x_cur[0] : -999.0) << ", good search " << r.good_search
+       << ", step_k size " << r.step_k.size();
+    bool hit = r.good_search && r.step_k.size() == 1 && r.x_cur.size() == 1 && abs(r.x_cur[0] - 2.0) < 1.0e-10;
+    CHK(hit, s0.str());
+    if (!hit)
+        return;
+    double taken = r.x_cur[0] - r.x_prev[0];
+    stringstream ss;
+    ss << setprecision(8) << "x1 went from " << r.x_prev[0] << " to " << r.x_cur[0] << " (clipped at the bound), a step of " << taken
+       << ", but the step kept for the bfgs update is " << r.step_k[0] << " (SQP.cpp:4458-4475 stores it before enforce_bounds, used at 5301)";
+    CHK(abs(r.step_k[0] - taken) < 1.0e-8, ss.str());
+}
+
+// finding 10: sqp_reset_hessian_every(100) should reset the hessian on iteration 99, 199...
+// and leave the bfgs update alone in between.  two iterations with and without it should
+// end with the same hessian
+static void test_rev_sqp_reset_hessian_every()
+{
+    cout << "[rev sqp 10: bfgs update with sqp_reset_hessian_every]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ", (x1 - 3.0) * (x1 - 3.0) + 2.0 * (x2 - 4.0) * (x2 - 4.0) + x1 * x2);
+        obs.update_rec("O2", 0.0);
+    };
+    vector<string> pars = { "x1 none relative 8.0 0.0 10.0 pg 1.0 0.0 1", "x2 none relative 8.0 0.0 10.0 pg 1.0 0.0 1" };
+    RevSqpRun r0 = rev_sqp_run("selftest_rev_sqp_reset0", pars, {}, {}, {}, model, 2);
+    RevSqpRun r1 = rev_sqp_run("selftest_rev_sqp_reset1", pars, {}, {}, { "++sqp_reset_hessian_every(100)" }, model, 2);
+    CHK(r0.ran && r1.ran, "the two runs should run, they threw: '" + r0.err + "' and '" + r1.err + "'");
+    if (!r0.ran || !r1.ran)
+        return;
+    Eigen::MatrixXd I = Eigen::MatrixXd::Identity(2, 2);
+    stringstream s0;
+    s0 << "test setup: without sqp_reset_hessian_every two iterations should move the hessian off identity, diagonal is "
+       << rev_vec(r0.hess.diagonal());
+    bool base_updated = r0.hess.rows() == 2 && !r0.hess.isApprox(I, 1.0e-10);
+    CHK(base_updated, s0.str());
+    if (!base_updated)
+        return;
+    bool said = r1.rec.find("starting BFGS hessian update") != string::npos;
+    stringstream ss;
+    ss << "with sqp_reset_hessian_every(100) two iterations should give the same hessian as without it (diagonal "
+       << rev_vec(r0.hess.diagonal()) << "), got diagonal " << rev_vec(r1.hess.diagonal())
+       << (said ? "" : "; the rec file never says 'starting BFGS hessian update'")
+       << " (SQP.cpp:3055-3068, the update is the else of the reset test)";
+    CHK(r1.hess.rows() == 2 && r1.hess.isApprox(r0.hess, 1.0e-10), ss.str());
+}
+
+// finding 11: a candidate is acceptable to the filter when no member dominates it (n&w
+// definition 15.2).  the tolerance is meant to ask for a bit more than that.  it multiplies
+// the objective, so for a negative objective it asks for less: a candidate that is worse
+// than a member in the objective and no better in violation gets in
+static void test_rev_sqp_filter_negative_objective()
+{
+    cout << "[rev sqp 11: filter margin with a negative objective]" << endl;
+    Parameters p;
+    Observations o;
+    {
+        // the same thing with a positive objective is turned down, as it should be
+        SqpFilter f(true, 0.001, 0.001);
+        f.accept(100.0, 0.0, 0.0, p, o, "a", 0, true);
+        CHK(!f.accept(100.05, 0.0, 0.0, p, o, "b"), "minimise, filter holds (obj 100, viol 0): a candidate (100.05, 0) should be turned down");
+    }
+    {
+        SqpFilter f(true, 0.001, 0.001);
+        f.accept(-100.05, 0.0, 0.0, p, o, "a", 0, true);
+        bool acc = f.accept(-100.0, 0.0, 0.0, p, o, "b");
+        CHK(!acc, "minimise, filter holds (obj -100.05, viol 0): a candidate (-100, 0) is worse in the objective and no better in violation, it should be turned down, it was accepted (SQP.cpp:51-55, -100 * 1.001 = -100.1 beats -100.05)");
+    }
+    {
+        SqpFilter f(false, 0.001, 0.001);
+        f.accept(-100.0, 0.0, 0.0, p, o, "a", 0, true);
+        bool acc = f.accept(-100.05, 0.0, 0.0, p, o, "b");
+        CHK(!acc, "maximise, filter holds (obj -100, viol 0): a candidate (-100.05, 0) is worse in the objective and no better in violation, it should be turned down, it was accepted (SQP.cpp:51-55, -100.05 * 0.999 = -99.95 beats -100)");
+    }
+}
+
+// finding 12: a prior information constraint that is in the working set should get a row in
+// the constraint jacobian.  x1 + x2 <= 2 is exactly on its limit at the starting point (1,1)
+// and the objective pushes into it, so it should be a working constraint for the base
+static void test_rev_sqp_pi_constraint_in_working_set()
+{
+    cout << "[rev sqp 12: prior information constraint in the working set]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ", (x1 - 3.0) * (x1 - 3.0) + (x2 - 4.0) * (x2 - 4.0));
+        obs.update_rec("O2", 0.0);
+    };
+    RevSqpRun r = rev_sqp_run("selftest_rev_sqp_pic", { "x1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+        "x2 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" }, { "pic 1.0 * x1 + 1.0 * x2 = 2.0 1.0 l_pi" }, { "l_pi" },
+        { "++opt_direction(min)" }, model, 1);
+    CHK(r.ran, "the run with a prior information constraint should run, it threw: " + r.err);
+    if (!r.ran)
+        return;
+    bool listed = r.rec.find("PIC") != string::npos || r.rec.find("pic") != string::npos;
+    CHK(listed, "test setup: the prior information constraint pic should be named in the rec file as a constraint");
+    string got;
+    for (auto& n : r.cn_base)
+        got += " " + n;
+    CHK(find(r.cn_base.begin(), r.cn_base.end(), "PIC") != r.cn_base.end(),
+        "pic (x1 + x2 <= 2) is on its limit at the base point (1,1) so it should be in the base working set with a row in the constraint jacobian, the working set is:" +
+        (got.empty() ? string(" (empty)") : got) + " (constraints.cpp:4426-4429, augment_constraint_mat_with_pi is empty)");
+}
+
+// ---- the localized multimodal solve: localization and multimodal working together ------
+// the multimodal solve upgrades each realization from its local group of realizations, with
+// the anomalies centred on that realization.  a localizer then limits which obs each par can
+// see.  these check the two together against cases where the answer is known another way
+
+// hands back one upgrade from the ies solver, with a thread count
+struct MmLocProbe : public IesSolveProbe
+{
+    using IesSolveProbe::IesSolveProbe;
+    bool loc_on() const { return use_localizer; }
+    vector<string> par_names() const { return act_par_names; }
+    vector<string> real_names() { return pe.get_real_names(); }
+    Eigen::MatrixXd upgrade(double cur_lam, double mm_alpha, int nthreads)
+    {
+        ParameterEnsemble pe_upgrade(pe.get_pest_scenario_ptr(), &rand_gen,
+            pe.get_eigen(vector<string>(), act_par_names, false), pe.get_real_names(), act_par_names);
+        pe_upgrade.set_zeros();
+        pe_upgrade.set_trans_status(pe.get_trans_status());
+        ObservationEnsemble oe_upgrade(oe.get_pest_scenario_ptr(), &rand_gen,
+            oe.get_eigen(vector<string>(), act_obs_names, false), oe.get_real_names(), act_obs_names);
+        Eigen::MatrixXd Am;
+        unordered_map<string, pair<vector<string>, vector<string>>> loc_map;
+        if (use_localizer)
+            loc_map = localizer.get_localanalysis_case_map(iter, act_obs_names, act_par_names, oe_upgrade, pe,
+                performance_log, file_manager.rec_ofstream());
+        else
+            loc_map["all"] = make_pair(act_obs_names, act_par_names);
+        EnsembleSolver es(performance_log, file_manager, pest_scenario, pe, oe_upgrade, oe_base, weights,
+            localizer, parcov, Am, ph, use_localizer, iter, act_par_names, act_obs_names, get_reg_factor());
+        if (mm_alpha > 0.0)
+        {
+            es.update_multimodal_components(mm_alpha);
+            es.solve_multimodal(nthreads, cur_lam, true, pe_upgrade, loc_map, mm_alpha);
+        }
+        else
+            es.solve(nthreads, cur_lam, true, pe_upgrade, loc_map);
+        return *pe_upgrade.get_eigen_ptr();
+    }
+};
+
+// the model the upgrade checks use: two pars, four obs, one of them not linear
+static void mmloc_model(Parameters& pars, Observations& obs)
+{
+    double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+    obs.update_rec("O1", p1);
+    obs.update_rec("O2", p2);
+    obs.update_rec("O3", p1 + p2);
+    obs.update_rec("O4", p1 * p2);
+}
+
+// what one upgrade case needs
+struct MmLocCase
+{
+    string name;
+    // weights of o1..o4
+    vector<double> weights = { 1.0, 2.0, 0.5, 1.5 };
+    // the localizer file, or empty for none
+    string loc_file;
+    string pe_file, oe_file;
+    int nreal = 12;
+    double alpha = 1.0;
+    int nthreads = 1;
+    vector<string> extra_opts;
+};
+
+struct MmLocResult
+{
+    string err;
+    bool loc_on = false;
+    vector<string> pnames, rnames;
+    Eigen::MatrixXd u;
+    // the upgrade of one par, by name
+    Eigen::VectorXd col(const string& pname) const
+    {
+        for (int i = 0; i < (int)pnames.size(); i++)
+            if (pnames[i] == pname)
+                return u.col(i);
+        return Eigen::VectorXd();
+    }
+};
+
+static MmLocResult mmloc_upgrade(const MmLocCase& c)
+{
+    MmLocResult r;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        vector<string> opts = { "++ies_num_reals(" + to_string(c.nreal) + ")", "++ies_include_base(false)",
+            "++ies_par_en(" + c.pe_file + ")", "++ies_obs_en(" + c.oe_file + ")",
+            "++ies_num_threads(" + to_string(c.nthreads) + ")" };
+        if (!c.loc_file.empty())
+            opts.push_back("++ies_localizer(" + c.loc_file + ")");
+        opts.insert(opts.end(), c.extra_opts.begin(), c.extra_opts.end());
+        vector<double> ovals = { 0.3, 0.6, 0.9, 0.2 };
+        vector<string> obs_lines;
+        for (int i = 0; i < 4; i++)
+        {
+            stringstream ss;
+            ss << "o" << i + 1 << " " << ovals[i] << " " << c.weights[i] << " og";
+            obs_lines.push_back(ss.str());
+        }
+        kt_write_pst(c.name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                               "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {}, obs_lines, { "og" }, {}, opts);
+        ofstream flog(c.name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(c.name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, c.name, frec);
+        p.get_control_info_4_mod().noptmax = 1;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(c.name + ".rns", mmloc_model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        MmLocProbe ies(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        ies.initialize();
+        r.loc_on = ies.loc_on();
+        r.pnames = ies.par_names();
+        r.rnames = ies.real_names();
+        where = "the upgrade";
+        r.u = ies.upgrade(1.0, c.alpha, c.nthreads);
+    }
+    catch (const exception& e)
+    {
+        r.err = "threw during " + where + ": " + e.what();
+    }
+    catch (...)
+    {
+        r.err = "threw during " + where;
+    }
+    cout.rdbuf(old);
+    return r;
+}
+
+// the par and obs+noise ensembles the upgrade checks start from.  clusters false: pars spread
+// over 0.05 to 0.95.  clusters true: the first half of the realizations near (0.2, 0.25) and
+// the second half near (0.8, 0.75), far apart next to their own spread.  keep limits the
+// files to those realizations (all of them if empty)
+static void mmloc_write_ensembles(const string& pe_file, const string& oe_file, int nreal, bool clusters,
+    const vector<int>& keep = vector<int>())
+{
+    std::mt19937 g(11);
+    std::uniform_real_distribution<double> ud(0.05, 0.95), us(-0.05, 0.05);
+    std::normal_distribution<double> nd(0.0, 0.1);
+    vector<double> ovals = { 0.3, 0.6, 0.9, 0.2 };
+    set<int> skeep(keep.begin(), keep.end());
+    ofstream fp(pe_file), fo(oe_file);
+    fp << "real_name,p1,p2" << endl;
+    fo << "real_name,o1,o2,o3,o4" << endl;
+    fp << setprecision(17);
+    fo << setprecision(17);
+    for (int k = 0; k < nreal; k++)
+    {
+        // every draw is made for every realization, so a kept realization is the same
+        // whichever others are kept
+        double p1 = ud(g), p2 = ud(g), s1 = us(g), s2 = us(g);
+        vector<double> noise;
+        for (int i = 0; i < 4; i++)
+            noise.push_back(nd(g));
+        if (clusters)
+        {
+            p1 = (k < nreal / 2 ? 0.2 : 0.8) + s1;
+            p2 = (k < nreal / 2 ? 0.25 : 0.75) + s2;
+        }
+        if ((!skeep.empty()) && (skeep.find(k) == skeep.end()))
+            continue;
+        fp << "r" << k << "," << p1 << "," << p2 << endl;
+        fo << "r" << k;
+        for (int i = 0; i < 4; i++)
+            fo << "," << ovals[i] + noise[i];
+        fo << endl;
+    }
+}
+
+// a localizer file: rows are obs, columns are pars, in the order given
+static void mmloc_write_loc(const string& fname, const vector<string>& pars, const vector<string>& obs,
+    const map<pair<string, string>, double>& vals)
+{
+    ofstream f(fname);
+    f << "obsnme";
+    for (auto& p : pars) f << "," << p;
+    f << endl;
+    for (auto& o : obs)
+    {
+        f << o;
+        for (auto& p : pars)
+        {
+            auto it = vals.find(make_pair(o, p));
+            f << "," << (it == vals.end() ? 0.0 : it->second);
+        }
+        f << endl;
+    }
+}
+
+static double mmloc_rel_diff(const Eigen::MatrixXd& a, const Eigen::MatrixXd& b)
+{
+    if ((a.rows() != b.rows()) || (a.cols() != b.cols()) || (a.size() == 0))
+        return 1.0e30;
+    double scale = max(b.cwiseAbs().maxCoeff(), 1.0e-300);
+    return (a - b).cwiseAbs().maxCoeff() / scale;
+}
+
+// a block localizer: p1 sees o1 and o3 only, p2 sees o2 and o4 only.  each par's localized
+// upgrade is then the non-localized upgrade from a control file where the obs it cannot see
+// have zero weight.  the local group is the whole ensemble (alpha 1), so which realizations
+// are in it does not depend on the weights
+static void test_ies_mm_loc_block_matches_restricted_obs()
+{
+    cout << "[localized multimodal solve: a block localizer matches solving each block on its own]" << endl;
+    string name = "selftest_mmloc_block";
+    mmloc_write_ensembles(name + "_pe.csv", name + "_oe.csv", 12, false);
+    mmloc_write_loc(name + "_loc.csv", { "p1", "p2" }, { "o1", "o2", "o3", "o4" },
+        { { { "o1", "p1" }, 1.0 }, { { "o3", "p1" }, 1.0 }, { { "o2", "p2" }, 1.0 }, { { "o4", "p2" }, 1.0 } });
+    for (double alpha : { 0.0, 1.0 })
+    {
+        string label = (alpha > 0.0) ? "multimodal (alpha 1.0)" : "standard";
+        MmLocCase c;
+        c.pe_file = name + "_pe.csv";
+        c.oe_file = name + "_oe.csv";
+        c.alpha = alpha;
+        MmLocCase c_loc = c, c_p1 = c, c_p2 = c;
+        c_loc.name = name + "_a";
+        c_loc.loc_file = name + "_loc.csv";
+        c_p1.name = name + "_b";
+        c_p1.weights = { 1.0, 0.0, 0.5, 0.0 };
+        c_p2.name = name + "_c";
+        c_p2.weights = { 0.0, 2.0, 0.0, 1.5 };
+        MmLocResult r_loc = mmloc_upgrade(c_loc), r_p1 = mmloc_upgrade(c_p1), r_p2 = mmloc_upgrade(c_p2);
+        CHK(r_loc.err.empty() && r_p1.err.empty() && r_p2.err.empty(),
+            label + ": the three solves run: " + r_loc.err + " " + r_p1.err + " " + r_p2.err);
+        if (!(r_loc.err.empty() && r_p1.err.empty() && r_p2.err.empty()))
+            continue;
+        CHK(r_loc.loc_on && !r_p1.loc_on && !r_p2.loc_on, label + ": the localizer is in use in the first solve only");
+        CHK(r_loc.u.allFinite() && r_loc.u.cwiseAbs().maxCoeff() > 0.0, label + ": the localized upgrade is finite and not zero");
+        double d1 = mmloc_rel_diff(r_loc.col("P1"), r_p1.col("P1")), d2 = mmloc_rel_diff(r_loc.col("P2"), r_p2.col("P2"));
+        stringstream ss;
+        ss << label << ": p1 (sees o1, o3) should get the upgrade of a solve with only o1 and o3 weighted, relative difference " << d1;
+        CHK(d1 < 1.0e-8, ss.str());
+        ss.str("");
+        ss << label << ": p2 (sees o2, o4) should get the upgrade of a solve with only o2 and o4 weighted, relative difference " << d2;
+        CHK(d2 < 1.0e-8, ss.str());
+        // and the block localizer is doing something: it is not the all-obs upgrade
+        MmLocCase c_all = c;
+        c_all.name = name + "_d";
+        MmLocResult r_all = mmloc_upgrade(c_all);
+        if (r_all.err.empty())
+            CHK(mmloc_rel_diff(r_loc.u, r_all.u) > 1.0e-4, label + ": the block localizer changes the upgrade from the one with no localizer");
+    }
+    kt_cleanup_prefix(name);
+}
+
+// a par the localizer cuts off from every obs is not moved, and the par next to it gets the
+// same upgrade as it does without the cut-off par's column being zero
+static void test_ies_mm_loc_cut_off_par_unmoved()
+{
+    cout << "[localized multimodal solve: a par with no obs in the localizer does not move]" << endl;
+    string name = "selftest_mmloc_cut";
+    mmloc_write_ensembles(name + "_pe.csv", name + "_oe.csv", 12, false);
+    map<pair<string, string>, double> ones, cut;
+    for (string o : { "o1", "o2", "o3", "o4" })
+    {
+        ones[make_pair(o, string("p1"))] = 1.0;
+        ones[make_pair(o, string("p2"))] = 1.0;
+        cut[make_pair(o, string("p1"))] = 1.0;
+    }
+    mmloc_write_loc(name + "_ones.csv", { "p1", "p2" }, { "o1", "o2", "o3", "o4" }, ones);
+    mmloc_write_loc(name + "_cut.csv", { "p1", "p2" }, { "o1", "o2", "o3", "o4" }, cut);
+    for (double alpha : { 1.0, 0.5 })
+    {
+        stringstream lab;
+        lab << "multimodal alpha " << alpha;
+        MmLocCase c;
+        c.pe_file = name + "_pe.csv";
+        c.oe_file = name + "_oe.csv";
+        c.alpha = alpha;
+        MmLocCase c_ones = c, c_cut = c;
+        c_ones.name = name + "_a";
+        c_ones.loc_file = name + "_ones.csv";
+        c_cut.name = name + "_b";
+        c_cut.loc_file = name + "_cut.csv";
+        MmLocResult r_ones = mmloc_upgrade(c_ones), r_cut = mmloc_upgrade(c_cut);
+        CHK(r_ones.err.empty() && r_cut.err.empty(), lab.str() + ": both solves run: " + r_ones.err + " " + r_cut.err);
+        if (!(r_ones.err.empty() && r_cut.err.empty()))
+            continue;
+        Eigen::VectorXd p2 = r_cut.col("P2");
+        stringstream ss;
+        ss << lab.str() << ": p2 has no obs in the localizer, its upgrade should be zero for every realization, largest is "
+           << (p2.size() ? p2.cwiseAbs().maxCoeff() : -1.0);
+        CHK((p2.size() == 12) && (p2.cwiseAbs().maxCoeff() == 0.0), ss.str());
+        double d1 = mmloc_rel_diff(r_cut.col("P1"), r_ones.col("P1"));
+        ss.str("");
+        ss << lab.str() << ": p1 still sees every obs, so its upgrade is the one it gets with an all-ones localizer, relative difference " << d1;
+        CHK(d1 < 1.0e-8, ss.str());
+    }
+    kt_cleanup_prefix(name);
+}
+
+// local groups and a localizer together.  12 realizations in two clusters of 6 that are far
+// apart in par space, local groups picked by par distance only (ies_multimodal_phi_weight 0).
+// a local group is the realization itself and its int(alpha * 12) nearest others, so with
+// alpha 0.42 that is itself and 5 others: its own cluster.  so its localized upgrade from the
+// whole ensemble should be the localized upgrade it gets from an ensemble that only has its
+// cluster in it (alpha 1, itself and the 5 others)
+static void test_ies_mm_loc_local_group_is_own_cluster()
+{
+    cout << "[localized multimodal solve: a realization is upgraded from its own cluster]" << endl;
+    string name = "selftest_mmloc_clus";
+    int nreal = 12;
+    mmloc_write_loc(name + "_loc.csv", { "p1", "p2" }, { "o1", "o2", "o3", "o4" },
+        { { { "o1", "p1" }, 1.0 }, { { "o3", "p1" }, 1.0 }, { { "o2", "p2" }, 1.0 }, { { "o4", "p2" }, 1.0 }, { { "o3", "p2" }, 1.0 } });
+    mmloc_write_ensembles(name + "_pe.csv", name + "_oe.csv", nreal, true);
+    vector<int> first, second;
+    for (int k = 0; k < nreal; k++)
+        (k < nreal / 2 ? first : second).push_back(k);
+    mmloc_write_ensembles(name + "_pe1.csv", name + "_oe1.csv", nreal, true, first);
+    mmloc_write_ensembles(name + "_pe2.csv", name + "_oe2.csv", nreal, true, second);
+    for (int with_loc = 0; with_loc < 2; with_loc++)
+    {
+        string label = with_loc ? "with a localizer" : "without a localizer";
+        MmLocCase c_all, c_1, c_2;
+        c_all.name = name + "_a";
+        c_all.pe_file = name + "_pe.csv";
+        c_all.oe_file = name + "_oe.csv";
+        c_all.alpha = 0.42;
+        c_all.extra_opts = { "++ies_multimodal_phi_weight(0.0)" };
+        c_1 = c_all;
+        c_1.name = name + "_b";
+        c_1.pe_file = name + "_pe1.csv";
+        c_1.oe_file = name + "_oe1.csv";
+        c_1.nreal = nreal / 2;
+        c_1.alpha = 1.0;
+        c_2 = c_1;
+        c_2.name = name + "_c";
+        c_2.pe_file = name + "_pe2.csv";
+        c_2.oe_file = name + "_oe2.csv";
+        if (with_loc)
+        {
+            c_all.loc_file = name + "_loc.csv";
+            c_1.loc_file = name + "_loc.csv";
+            c_2.loc_file = name + "_loc.csv";
+        }
+        MmLocResult r_all = mmloc_upgrade(c_all), r_1 = mmloc_upgrade(c_1), r_2 = mmloc_upgrade(c_2);
+        CHK(r_all.err.empty() && r_1.err.empty() && r_2.err.empty(),
+            label + ": the three solves run: " + r_all.err + " " + r_1.err + " " + r_2.err);
+        if (!(r_all.err.empty() && r_1.err.empty() && r_2.err.empty()))
+            continue;
+        CHK((r_all.u.rows() == nreal) && (r_1.u.rows() == nreal / 2) && (r_2.u.rows() == nreal / 2),
+            label + ": 12 realizations in the whole ensemble and 6 in each cluster");
+        if (!((r_all.u.rows() == nreal) && (r_1.u.rows() == nreal / 2) && (r_2.u.rows() == nreal / 2)))
+            continue;
+        Eigen::MatrixXd by_cluster(nreal, r_all.u.cols());
+        by_cluster.topRows(nreal / 2) = r_1.u;
+        by_cluster.bottomRows(nreal / 2) = r_2.u;
+        CHK(r_all.u.allFinite() && r_all.u.cwiseAbs().maxCoeff() > 0.0, label + ": the upgrade is finite and not zero");
+        double d = mmloc_rel_diff(r_all.u, by_cluster);
+        stringstream ss;
+        ss << label << ": each realization's upgrade from the whole ensemble (alpha 0.42) should be its upgrade from its own "
+           << "cluster alone (alpha 1.0), relative difference " << d;
+        CHK(d < 1.0e-8, ss.str());
+        // the clusters matter: the whole-ensemble local group (alpha 1) gives another answer
+        MmLocCase c_whole = c_all;
+        c_whole.name = name + "_d";
+        c_whole.alpha = 1.0;
+        MmLocResult r_whole = mmloc_upgrade(c_whole);
+        if (r_whole.err.empty())
+            CHK(mmloc_rel_diff(r_whole.u, by_cluster) > 1.0e-3,
+                label + ": using the whole ensemble as the local group gives a different upgrade, so the check above means something");
+    }
+    kt_cleanup_prefix(name);
+}
+
+// the same localized multimodal upgrade whatever the thread count, the order of the rows and
+// columns in the localizer file, and whether pars with the same obs are solved together
+// (ies_localizer_combine_common)
+static void test_ies_mm_loc_threads_order_combine()
+{
+    cout << "[localized multimodal solve: threads, localizer file order and combine_common do not change the upgrade]" << endl;
+    string name = "selftest_mmloc_same";
+    mmloc_write_ensembles(name + "_pe.csv", name + "_oe.csv", 12, false);
+    map<pair<string, string>, double> vals = { { { "o1", "p1" }, 1.0 }, { { "o3", "p1" }, 1.0 }, { { "o4", "p1" }, 1.0 },
+        { { "o1", "p2" }, 1.0 }, { { "o3", "p2" }, 1.0 }, { { "o4", "p2" }, 1.0 } };
+    mmloc_write_loc(name + "_loc.csv", { "p1", "p2" }, { "o1", "o2", "o3", "o4" }, vals);
+    mmloc_write_loc(name + "_loc_rev.csv", { "p2", "p1" }, { "o4", "o3", "o2", "o1" }, vals);
+    for (double alpha : { 1.0, 0.5 })
+    {
+        stringstream lab;
+        lab << "multimodal alpha " << alpha;
+        MmLocCase base;
+        base.pe_file = name + "_pe.csv";
+        base.oe_file = name + "_oe.csv";
+        base.alpha = alpha;
+        base.loc_file = name + "_loc.csv";
+        base.name = name + "_a";
+        MmLocResult r0 = mmloc_upgrade(base);
+        CHK(r0.err.empty() && r0.loc_on && r0.u.allFinite() && (r0.u.size() > 0) && (r0.u.cwiseAbs().maxCoeff() > 0.0),
+            lab.str() + ": the reference solve (1 thread) runs and gives a finite upgrade: " + r0.err);
+        if (!r0.err.empty())
+            continue;
+        MmLocCase c_thr = base;
+        c_thr.name = name + "_b";
+        c_thr.nthreads = 4;
+        MmLocResult r_thr = mmloc_upgrade(c_thr);
+        stringstream ss;
+        double d = r_thr.err.empty() ? mmloc_rel_diff(r_thr.u, r0.u) : 1.0e30;
+        ss << lab.str() << ": 4 threads should give the 1 thread upgrade, relative difference " << d << " " << r_thr.err;
+        CHK(d < 1.0e-10, ss.str());
+        MmLocCase c_rev = base;
+        c_rev.name = name + "_c";
+        c_rev.loc_file = name + "_loc_rev.csv";
+        MmLocResult r_rev = mmloc_upgrade(c_rev);
+        d = r_rev.err.empty() ? mmloc_rel_diff(r_rev.u, r0.u) : 1.0e30;
+        ss.str("");
+        ss << lab.str() << ": the localizer file with its rows and columns in another order should give the same upgrade, relative difference "
+           << d << " " << r_rev.err;
+        CHK(d < 1.0e-10, ss.str());
+        MmLocCase c_comb = base;
+        c_comb.name = name + "_d";
+        c_comb.extra_opts = { "++ies_localizer_combine_common(true)" };
+        MmLocResult r_comb = mmloc_upgrade(c_comb);
+        d = r_comb.err.empty() ? mmloc_rel_diff(r_comb.u, r0.u) : 1.0e30;
+        ss.str("");
+        ss << lab.str() << ": ies_localizer_combine_common(true) should give the same upgrade, relative difference " << d << " " << r_comb.err;
+        CHK(d < 1.0e-8, ss.str());
+    }
+    kt_cleanup_prefix(name);
+}
+
+// what a whole localized run ends with
+struct MmLocRun
+{
+    string err;
+    double phi0 = -1.0, phi1 = -1.0;
+    vector<string> pnames;
+    Eigen::MatrixXd prior, post;
+    Eigen::VectorXd col(const Eigen::MatrixXd& m, const string& pname) const
+    {
+        for (int i = 0; i < (int)pnames.size(); i++)
+            if (pnames[i] == pname)
+                return m.col(i);
+        return Eigen::VectorXd();
+    }
+};
+
+// a whole ies run with the model in the test: iterations of begin_iteration, solve_glm,
+// end_iteration, the way the ies loop does them
+static MmLocRun mmloc_run(const string& name, int niter, std::function<void(Parameters&, Observations&)> model)
+{
+    MmLocRun r;
+    r.err = rev_ies_run(name, niter, model, [&](RevIesProbe& ies, Pest& p, string& where)
+    {
+        r.pnames = ies.pars().get_var_names();
+        r.prior = *ies.pars().get_eigen_ptr();
+        r.phi0 = ies.get_phi_handler().get_representative_phi(L2PhiHandler::phiType::ACTUAL);
+        for (int i = 0; i < niter; i++)
+        {
+            where = "iteration " + to_string(i + 1);
+            ies.begin_iteration();
+            ies.solve_glm();
+            ies.end_iteration();
+        }
+        // same rows as the prior, in case realizations were dropped
+        r.post = ies.pars().get_eigen(ies.pars().get_real_names(), r.pnames);
+        r.prior = ies.prior().get_eigen(ies.pars().get_real_names(), r.pnames);
+        r.phi1 = ies.get_phi_handler().get_representative_phi(L2PhiHandler::phiType::ACTUAL);
+    });
+    return r;
+}
+
+// a whole run of a problem with two answers: o1 = p1^2 and o2 = p2^2, both measured as 1, so
+// each par can be -1 or +1.  the localizer lets p1 see o1 only and p2 see o2 only, and p3 see
+// nothing.  with the multimodal solve each realization should go to the answer on its own
+// side of zero.  the standard solve works from the mean, where p and p^2 are not correlated.
+// the local groups are picked by par distance only (ies_multimodal_phi_weight 0): p and -p
+// have the same phi, so phi cannot tell the two sides apart
+static void test_ies_mm_loc_two_answer_run()
+{
+    cout << "[localized multimodal run: a problem with two answers, a par cut off by the localizer]" << endl;
+    string name = "selftest_mmloc_run";
+    int nreal = 40;
+    {
+        std::mt19937 g(5);
+        std::uniform_real_distribution<double> ud(-2.0, 2.0);
+        ofstream fp(name + "_pe.csv");
+        fp << setprecision(17) << "real_name,p1,p2,p3" << endl;
+        for (int k = 0; k < nreal; k++)
+        {
+            double p1 = ud(g), p2 = ud(g), p3 = ud(g);
+            // each side runs from 0.5 to 2, so the two sides are 1.0 apart and a local group
+            // picked by par distance is all on one side
+            p1 = (p1 < 0.0 ? -1.0 : 1.0) * (0.5 + 0.75 * abs(p1));
+            p2 = (p2 < 0.0 ? -1.0 : 1.0) * (0.5 + 0.75 * abs(p2));
+            fp << "r" << k << "," << p1 << "," << p2 << "," << p3 << endl;
+        }
+    }
+    mmloc_write_loc(name + "_loc.csv", { "p1", "p2", "p3" }, { "o1", "o2" }, { { { "o1", "p1" }, 1.0 }, { { "o2", "p2" }, 1.0 } });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1 * p1);
+        obs.update_rec("O2", p2 * p2);
+    };
+    auto run = [&](const string& cname, double alpha, double phi_weight = 0.0)
+    {
+        vector<string> opts = { "++ies_num_reals(" + to_string(nreal) + ")", "++ies_include_base(false)",
+            "++ies_par_en(" + name + "_pe.csv)", "++ies_no_noise(true)", "++ies_num_threads(1)",
+            "++ies_localizer(" + name + "_loc.csv)", "++ies_subset_size(-10)", "++ies_enforce_bounds(true)" };
+        if (alpha > 0.0)
+        {
+            stringstream ss;
+            ss << "++ies_multimodal_alpha(" << alpha << ")";
+            opts.push_back(ss.str());
+            stringstream sw;
+            sw << "++ies_multimodal_phi_weight(" << phi_weight << ")";
+            opts.push_back(sw.str());
+        }
+        kt_write_pst(cname, { "p1 none relative 0.5 -3.0 3.0 pg 1.0 0.0 1",
+                              "p2 none relative 0.5 -3.0 3.0 pg 1.0 0.0 1",
+                              "p3 none relative 0.5 -3.0 3.0 pg 1.0 0.0 1" }, {},
+            { "o1 1.0 10.0 og", "o2 1.0 10.0 og" }, { "og" }, {}, opts);
+        return mmloc_run(cname, 8, model);
+    };
+    MmLocRun mm = run(name + "_a", 0.25), st = run(name + "_b", 0.0);
+    CHK(mm.err.empty(), "the localized multimodal run finishes: " + mm.err);
+    CHK(st.err.empty(), "the localized standard run finishes: " + st.err);
+    if (!mm.err.empty())
+    {
+        kt_cleanup_prefix(name);
+        return;
+    }
+    stringstream ss;
+    ss << "localized multimodal: mean phi " << mm.phi0 << " at the start, " << mm.phi1 << " after 8 iterations";
+    CHK(mm.post.allFinite() && (mm.phi1 < 0.2 * mm.phi0), ss.str() + " (should fall by more than 5 times)");
+    // p3 is cut off: exactly where it started
+    Eigen::VectorXd d3 = mm.col(mm.post, "P3") - mm.col(mm.prior, "P3");
+    ss.str("");
+    ss << "localized multimodal: p3 has no obs in the localizer, so it stays at its prior values, largest move " << (d3.size() ? d3.cwiseAbs().maxCoeff() : -1.0);
+    CHK((d3.size() > 0) && (d3.cwiseAbs().maxCoeff() == 0.0), ss.str());
+    // p1 and p2: each realization on its own side of zero, close to -1 or +1, and both sides in use
+    for (string pn : { "P1", "P2" })
+    {
+        Eigen::VectorXd a = mm.col(mm.prior, pn), b = mm.col(mm.post, pn);
+        int n = (int)b.size(), same_side = 0, near = 0, neg = 0, pos = 0, closer = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if ((a[i] < 0.0) == (b[i] < 0.0)) same_side++;
+            if (abs(abs(b[i]) - 1.0) < 0.5) near++;
+            if (abs(abs(b[i]) - 1.0) <= abs(abs(a[i]) - 1.0) + 1.0e-12) closer++;
+            if (b[i] < 0.0) neg++; else pos++;
+        }
+        ss.str("");
+        ss << "localized multimodal, " << pn << ": of " << n << " realizations " << same_side << " stay on their side of zero, "
+           << near << " end within 0.5 of -1 or +1, " << closer << " end no further from their answer than they started, "
+           << neg << " end negative and " << pos << " positive";
+        CHK((n > 0) && (same_side == n) && (near >= (int)(0.8 * n)) && (closer >= (int)(0.8 * n)) && (neg >= n / 4) && (pos >= n / 4), ss.str());
+    }
+    if (st.err.empty())
+    {
+        ss.str("");
+        ss << "the multimodal solve does better here than the standard solve: mean phi " << mm.phi1 << " against " << st.phi1
+           << " (both started at " << mm.phi0 << ")";
+        CHK(mm.phi1 < st.phi1, ss.str());
+    }
+    // for the record, not checked: the same run with the local groups picked half and all by phi
+    auto report = [&](const string& label, const MmLocRun& r)
+    {
+        cout << "  note: " << label << ": ";
+        if (!r.err.empty())
+        {
+            cout << r.err << endl;
+            return;
+        }
+        cout << "mean phi " << r.phi0 << " -> " << r.phi1;
+        for (string pn : { "P1", "P2" })
+        {
+            Eigen::VectorXd a = r.col(r.prior, pn), b = r.col(r.post, pn);
+            int n = (int)b.size(), same_side = 0, near = 0, neg = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if ((a[i] < 0.0) == (b[i] < 0.0)) same_side++;
+                if (abs(abs(b[i]) - 1.0) < 0.5) near++;
+                if (b[i] < 0.0) neg++;
+            }
+            cout << "; " << pn << ": " << same_side << " of " << n << " on their own side, " << near << " within 0.5 of an answer, "
+                 << neg << " negative / " << n - neg << " positive";
+        }
+        cout << endl;
+    };
+    report("ies_multimodal_phi_weight 0.0 (par distance only)", mm);
+    report("ies_multimodal_phi_weight 0.5 (the default)", run(name + "_c", 0.25, 0.5));
+    report("ies_multimodal_phi_weight 1.0 (phi only)", run(name + "_d", 0.25, 1.0));
+    if (st.err.empty())
+        report("standard solve, no multimodal", st);
+    kt_cleanup_prefix(name);
+}
+
+// a whole run with autoadaloc and the multimodal solve together, on a problem where each par
+// sets one obs (o_i = p_i), so the right par-obs pairs are plain to see
+static void test_ies_mm_autoadaloc_run()
+{
+    cout << "[autoadaloc and the multimodal solve in one run]" << endl;
+    string name = "selftest_mmloc_aal";
+    int nreal = 40;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("P1"));
+        obs.update_rec("O2", pars.get_rec("P2"));
+        obs.update_rec("O3", pars.get_rec("P3"));
+    };
+    kt_write_pst(name, { "p1 none relative 0.0 -5.0 5.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.0 -5.0 5.0 pg 1.0 0.0 1",
+                         "p3 none relative 0.0 -5.0 5.0 pg 1.0 0.0 1" }, {},
+        { "o1 1.0 5.0 og", "o2 -1.0 5.0 og", "o3 2.0 5.0 og" }, { "og" }, {},
+        { "++ies_num_reals(" + to_string(nreal) + ")", "++ies_include_base(false)", "++ies_no_noise(true)",
+          "++ies_num_threads(1)", "++ies_autoadaloc(true)", "++ies_multimodal_alpha(0.5)", "++ies_subset_size(-10)" });
+    MmLocRun r = mmloc_run(name, 4, model);
+    CHK(r.err.empty(), "the autoadaloc multimodal run finishes: " + r.err);
+    if (r.err.empty())
+    {
+        stringstream ss;
+        ss << "autoadaloc with multimodal: mean phi " << r.phi0 << " at the start, " << r.phi1 << " after 4 iterations";
+        CHK(r.post.allFinite() && (r.phi1 < 0.1 * r.phi0), ss.str() + " (should fall by more than 10 times)");
+        vector<double> want = { 1.0, -1.0, 2.0 };
+        vector<string> pn = { "P1", "P2", "P3" };
+        for (int i = 0; i < 3; i++)
+        {
+            Eigen::VectorXd b = r.col(r.post, pn[i]);
+            ss.str("");
+            ss << "autoadaloc with multimodal: " << pn[i] << " should end near " << want[i] << ", its mean is " << (b.size() ? b.mean() : -999.0);
+            CHK((b.size() > 0) && (abs(b.mean() - want[i]) < 0.25), ss.str());
+        }
+    }
+    kt_cleanup_prefix(name);
+}
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -14561,12 +15799,32 @@ int main()
     run_test(test_rev_solve_enif_graph_precision, "test_rev_solve_enif_graph_precision");
     run_test(test_rev_solve_mm_weight_sum_scale, "test_rev_solve_mm_weight_sum_scale");
     run_test(test_rev_solve_mm_localized_centering, "test_rev_solve_mm_localized_centering");
+    run_test(test_ies_mm_loc_block_matches_restricted_obs, "test_ies_mm_loc_block_matches_restricted_obs");
+    run_test(test_ies_mm_loc_cut_off_par_unmoved, "test_ies_mm_loc_cut_off_par_unmoved");
+    run_test(test_ies_mm_loc_local_group_is_own_cluster, "test_ies_mm_loc_local_group_is_own_cluster");
+    run_test(test_ies_mm_loc_threads_order_combine, "test_ies_mm_loc_threads_order_combine");
+    run_test(test_ies_mm_loc_two_answer_run, "test_ies_mm_loc_two_answer_run");
+    run_test(test_ies_mm_autoadaloc_run, "test_ies_mm_autoadaloc_run");
     run_test(test_rev_ens_rescov_scaling, "test_rev_ens_rescov_scaling");
     run_test(test_rev_ens_unordered_fixed_scale, "test_rev_ens_unordered_fixed_scale");
     run_test(test_rev_ens_chglim_norm_map, "test_rev_ens_chglim_norm_map");
     run_test(test_rev_ens_moment_std, "test_rev_ens_moment_std");
     run_test(test_rev_ens_autoadaloc_bg_columns, "test_rev_ens_autoadaloc_bg_columns");
     run_test(test_rev_ens_append_rows_col_order, "test_rev_ens_append_rows_col_order");
+    run_test(test_rev_sqp_maximize_direction, "test_rev_sqp_maximize_direction");
+    run_test(test_rev_sqp_null_space_two_constraints, "test_rev_sqp_null_space_two_constraints");
+    run_test(test_rev_sqp_null_space_range_sign, "test_rev_sqp_null_space_range_sign");
+    run_test(test_rev_sqp_direct_multiplier_sign, "test_rev_sqp_direct_multiplier_sign");
+    run_test(test_rev_sqp_bfgs_initial_scale, "test_rev_sqp_bfgs_initial_scale");
+    run_test(test_rev_sqp_bfgs_powell_damping, "test_rev_sqp_bfgs_powell_damping");
+    run_test(test_rev_sqp_constrained_trust_region, "test_rev_sqp_constrained_trust_region");
+    run_test(test_rev_sqp_dogleg_cauchy, "test_rev_sqp_dogleg_cauchy");
+    run_test(test_rev_sqp_trust_region_rho, "test_rev_sqp_trust_region_rho");
+    run_test(test_rev_sqp_null_space_multiplier_scale, "test_rev_sqp_null_space_multiplier_scale");
+    run_test(test_rev_sqp_step_after_bounds, "test_rev_sqp_step_after_bounds");
+    run_test(test_rev_sqp_reset_hessian_every, "test_rev_sqp_reset_hessian_every");
+    run_test(test_rev_sqp_filter_negative_objective, "test_rev_sqp_filter_negative_objective");
+    run_test(test_rev_sqp_pi_constraint_in_working_set, "test_rev_sqp_pi_constraint_in_working_set");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;
