@@ -1703,8 +1703,8 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		//apply facorig correction if needed
 		if (ctl_parameter_info.get_parameter_rec_ptr(p.first)->tranform_type == ParameterRec::TRAN_TYPE::NONE)
 		{
-			if (abs(p.second) < abs(orig_val) * facorig)
-				p.second = orig_val * facorig;
+			// facorig stands in for the current value only.  the value the upgrade wants is
+			// what gets tested against the limits, so it is left alone
 			if (abs(last_val) < abs(orig_val * facorig))
 				last_val = orig_val * facorig;
 		}

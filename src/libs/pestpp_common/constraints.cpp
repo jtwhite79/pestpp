@@ -1803,9 +1803,9 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 	//get the index (which realization number) represents the risk value according to constraint sense
 	//
 	//the "less than" realization index is just the risk value times the number of reals
-	int lt_idx = int(_risk * cur_num_reals);
-	//the greater than index is the opposite direction
-	int gt_idx = int((1.0 - _risk) * cur_num_reals);
+	int lt_idx = min(int(_risk * cur_num_reals), cur_num_reals - 1);
+	//the greater than index is the same place counted from the other end of the sorted stack
+	int gt_idx = (cur_num_reals - 1) - lt_idx;
 	//the equality constraint risk index
 	int eq_idx = int(0.5 * cur_num_reals);
 	//get the mean-centered anomalies - we want to subtract off the mean 
@@ -1949,20 +1949,17 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	for (int i = 0; i < num_obs_constraints(); ++i)
 	{
 		string name = ctl_ord_obs_constraint_names[i];
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		// one pair of bounds per row: an equality row has both at its residual
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residuals[i]);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residuals[i]);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residuals[i]);
-			constraint_lb.push_back(residuals[i]);
-		}
 	}
 
 
@@ -1971,20 +1968,16 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	{
 		string name = ctl_ord_pi_constraint_names[i];
 		double residual = -constraints_pi.get_pi_rec(name).calc_residual(current_pars);
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residual);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residual);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residual);
-			constraint_lb.push_back(residual);
-		}
 	}
 	current_bounds = pair<vector<double>, vector<double>>(constraint_lb, constraint_ub);
 	return current_bounds;

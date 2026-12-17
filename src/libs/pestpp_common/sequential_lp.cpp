@@ -1013,11 +1013,12 @@ void sequentialLP::iter_postsolve()
 	{
 		name = dv_names[i];
 		val = current_pars[name];
-		diff = abs(optimal_vals[i] - current_pars[name]);
+		// the lp solution is the change in each dec var
+		diff = abs(optimal_vals[i]);
 		upgrade_pars.update_rec(name,optimal_vals[i] + val);
 		dv_changes.update_rec(name,upgrade_pars[name] - val);
 		max_abs_dec_var_change = (diff > max_abs_dec_var_change) ? diff : max_abs_dec_var_change;
-		max_abs_dec_var_val = (abs(val) > max_abs_dec_var_val) ? val : max_abs_dec_var_val;
+		max_abs_dec_var_val = (abs(val) > max_abs_dec_var_val) ? abs(val) : max_abs_dec_var_val;
 	}
 	max_abs_dec_var_change /= max(max_abs_dec_var_val,1.0);
 
@@ -1043,9 +1044,16 @@ void sequentialLP::iter_postsolve()
         if (se_names.find(name) == send)
             use_names.push_back(name);
 
+    // the response matrix has the regular dec var columns first and the external ones (zero
+    // columns) after, so the changes have to be in that order too
+    vector<string> est_names = use_names;
+    for (auto &name : dv_names)
+        if (se_names.find(name) != send)
+            est_names.push_back(name);
+
 	Eigen::VectorXd est_obs_vec = current_constraints_sim.get_data_eigen_vec(constraints.get_obs_constraint_names()) +  
 		jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false,dv_names.size()) *
-		dv_changes.get_partial_data_eigen_vec(dv_names);
+		dv_changes.get_partial_data_eigen_vec(est_names);
 	upgrade_obs.update_without_clear(constraints.get_obs_constraint_names(), est_obs_vec);
 	constraints.postsolve_obs_constraints_report(current_constraints_sim, upgrade_obs, "estimated",slp_iter);
 	constraints.write_res_files(upgrade_obs, upgrade_pars, "est",slp_iter);
@@ -1100,6 +1108,7 @@ void sequentialLP::iter_postsolve()
 
 		diff = abs(constraints_sim[name] - upgrade_obs[name]);
 		max_abs_constraint_change = (diff > max_abs_constraint_change) ? diff : max_abs_constraint_change;
+		val = max(abs(constraints_sim[name]), abs(upgrade_obs[name]));
 		max_abs_constraint_val = (val > max_abs_constraint_val) ? val : max_abs_constraint_val;
 	}
 	max_abs_constraint_change /= max(max_abs_constraint_val,1.0);

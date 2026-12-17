@@ -11417,6 +11417,913 @@ static void test_rev_util_parchglim_check()
 }
 
 
+// ---- glm and jacobian problems from the code review (rev_glm) --------------------------
+
+// hands out the protected jacobian routines so they can be called with known runs
+struct RevGlmJacProbe : public Jacobian
+{
+    using Jacobian::Jacobian;
+    void set_obs_names(const vector<string>& obs) { base_sim_obs_names = obs; }
+    vector<Eigen::Triplet<double> > p_calc_derivative(const string& par, double base_val, list<JacobianRun>& runs,
+        const ParameterGroupInfo& gi, const PriorInformation& pi, bool splitswh)
+    {
+        return calc_derivative(par, base_val, 0, runs, gi, pi, splitswh);
+    }
+    bool p_forward_diff(const string& par, const Parameters& numeric_pars, const ParameterGroupInfo& gi,
+        const ParameterInfo& ctl_par_info, const ParamTransformSeq& pts, double& new_par)
+    {
+        set<string> oob;
+        return forward_diff(par, numeric_pars, gi, ctl_par_info, pts, new_par, oob);
+    }
+};
+
+// facorig stands in for the current value b0 of a par that has become very small, in the
+// change limit equations only (manual 3.2.5).  it must not replace the value the upgrade
+// wants.  par none/factor, initial 1000, facorig 0.001 (so facorig * initial = 1), current
+// 1.2, upgrade wants 0.01: the factor limit is 1.2 / 5 = 0.24.  the code swaps the 0.01 for
+// 1.0 before testing it, sees nothing wrong and lets 0.01 through
+static void test_rev_glm_facorig_proposed_value()
+{
+    cout << "[facorig does not hide an upgrade value that breaks the factor limit]" << endl;
+    string name = "selftest_rev_glm_facorig";
+    // initial 1.0 is the same move without facorig getting involved (facorig * initial = 0.001)
+    for (double initial : { 1.0, 1000.0 })
+    {
+        stringstream pl;
+        pl << "p1 none factor " << initial << " -1.0e+10 1.0e+10 pg 1.0 0.0 1";
+        kt_write_pst(name, { pl.str() }, {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        ofstream frec(name + ".rec");
+        try
+        {
+            Pest p;
+            kt_load(p, name, frec);
+            Parameters up, last;
+            up.insert("P1", 0.01);
+            last.insert("P1", 1.2);
+            p.enforce_par_limits(&pfm, up, last, true, true);
+            double u1 = up.get_rec("P1");
+            stringstream ss;
+            ss << "initial " << initial << ", facorig " << p.get_control_info().facorig
+               << ": 1.2 -> 0.01 with facparmax 5 should stop at 0.24, got " << u1;
+            if (initial == 1000.0)
+                ss << " (Pest.cpp:1688)";
+            CHK(u1 >= 0.24 - 1.0e-9, ss.str());
+        }
+        catch (const exception& e)
+        {
+            CHK(false, string("facorig change limit check threw: ") + e.what());
+        }
+        frec.close();
+        flog.close();
+        kt_cleanup(name);
+    }
+}
+
+// nphinored: stop when phi has not been lowered over NPHINORED successive iterations.
+// nphinored 3, phi 10, 11, 11, 11: iterations 2, 3 and 4 did not lower phi, so the fourth
+// one ends the run.  the other criteria are switched off (phiredstp 0 with nphistp 10,
+// relparstp 0)
+static void test_rev_glm_nphinored_count()
+{
+    cout << "[nphinored stops after NPHINORED iterations without a lower phi]" << endl;
+    try
+    {
+        TerminationController tc(50, 0.0, 10, 3, 0.0, 10, false, 0.0);
+        vector<double> phis{ 10.0, 11.0, 11.0, 11.0 };
+        vector<bool> stop;
+        for (double phi : phis)
+        {
+            PhiComponets pc;
+            pc.meas = phi;
+            stop.push_back(tc.process_iteration(pc, 1.0));
+        }
+        CHK(!stop[0] && !stop[1] && !stop[2], "no stop in the first three iterations (two without a lower phi)");
+        CHK(stop[3], "nphinored 3, phi 10, 11, 11, 11: three successive iterations without a lower phi "
+            "should stop at iteration 4, got stop = " + string(stop[3] ? "true" : "false") +
+            " (TerminationController.cpp:154)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("nphinored check threw: ") + e.what());
+    }
+}
+
+// nrelpar: stop when the largest relative par change is below RELPARSTP over NRELPAR
+// successive iterations.  nrelpar 3, relparstp 0.01, relative change 0.001 three times while
+// phi keeps falling: the third iteration ends the run
+static void test_rev_glm_nrelpar_count()
+{
+    cout << "[nrelpar stops after NRELPAR iterations of small par changes]" << endl;
+    try
+    {
+        TerminationController tc(50, 0.0, 10, 10, 0.01, 3, false, 0.0);
+        vector<double> phis{ 10.0, 9.0, 8.0 };
+        vector<bool> stop;
+        for (double phi : phis)
+        {
+            PhiComponets pc;
+            pc.meas = phi;
+            stop.push_back(tc.process_iteration(pc, 0.001));
+        }
+        CHK(!stop[0] && !stop[1], "no stop after one or two iterations of small par changes");
+        CHK(stop[2], "nrelpar 3, relparstp 0.01, relative change 0.001 in three successive iterations "
+            "should stop at iteration 3, got stop = " + string(stop[2] ? "true" : "false") +
+            " (TerminationController.cpp:165)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("nrelpar check threw: ") + e.what());
+    }
+}
+
+// phiredstp: stop when NPHISTP iterations have (phi_i - phi_min) / phi_i <= PHIREDSTP.  the
+// code compares the spread of the NPHISTP lowest phis with phiredstp times the phi of the
+// iteration just done, so one iteration with a very high phi ends the run.  phiredstp 0.01,
+// nphistp 3, phi 12, 11, 10, 500: only the phi of 10 is within 1% of the lowest
+static void test_rev_glm_phiredstp_scale()
+{
+    cout << "[phiredstp is relative to the low phis, not the current phi]" << endl;
+    try
+    {
+        // three phis within 1% of the lowest: this one should stop
+        {
+            TerminationController tc(50, 0.01, 3, 10, 0.0, 10, false, 0.0);
+            bool stop = false;
+            for (double phi : { 10.02, 10.01, 10.0 })
+            {
+                PhiComponets pc;
+                pc.meas = phi;
+                stop = tc.process_iteration(pc, 1.0);
+            }
+            CHK(stop, "phi 10.02, 10.01, 10: three iterations within 1% of the lowest phi stop the run");
+        }
+        {
+            TerminationController tc(50, 0.01, 3, 10, 0.0, 10, false, 0.0);
+            vector<bool> stop;
+            for (double phi : { 12.0, 11.0, 10.0, 500.0 })
+            {
+                PhiComponets pc;
+                pc.meas = phi;
+                stop.push_back(tc.process_iteration(pc, 1.0));
+            }
+            CHK(!stop[0] && !stop[1] && !stop[2], "phi 12, 11, 10 does not stop (they differ by 9% and 17%)");
+            CHK(!stop[3], "phiredstp 0.01, nphistp 3, phi 12, 11, 10, 500: only one iteration is within 1% of "
+                "the lowest phi so the run should go on, got stop = " + string(stop[3] ? "true" : "false") +
+                " (the spread of 2 is compared with 0.01 * 500) (TerminationController.cpp:159)");
+        }
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("phiredstp check threw: ") + e.what());
+    }
+}
+
+// glm_normal_form(ident): the upgrade should solve (JtQJ + lambda I) u = JtQ r.  the code
+// turns each singular value s of JtQJ into s (1 + sqrt(lambda)) instead of s + lambda, so
+// a weakly sensitive par gets almost no damping.  J = diag(1, 0.1), unit weights, r = (1, 1)
+static void test_rev_glm_ident_lambda()
+{
+    cout << "[glm_normal_form(ident) adds lambda to the diagonal of the normal matrix]" << endl;
+    string name = "selftest_rev_glm_ident";
+    kt_write_pst(name, { "p1 none relative 1.0 -100.0 100.0 pg 1.0 0.0 1",
+                         "p2 none relative 2.0 -100.0 100.0 pg 1.0 0.0 1" },
+                 {}, { "o1 0.0 1.0 og", "o2 0.0 1.0 og" }, { "og" }, {},
+                 { "++glm_normal_form(ident)", "++jac_scale(false)" });
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    try
+    {
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        fm.open_ofile_ext("svd");
+        Pest p;
+        kt_load(p, name, frec);
+        OutputFileWriter ofw(fm, p);
+        CHK(p.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT,
+            "glm_normal_form(ident) is read from the control file");
+
+        vector<string> pnames{ "P1", "P2" };
+        vector<string> onames{ "O1", "O2" };
+        Eigen::MatrixXd jm(2, 2);
+        jm << 1.0, 0.0,
+              0.0, 0.1;
+        Eigen::VectorXd var(2);
+        var << 1.0, 1.0;
+        Eigen::MatrixXd cpd = var.asDiagonal();
+        Covariance parcov(pnames, cpd.sparseView(), Mat::MatType::DIAGONAL);
+
+        Parameters p0 = p.get_ctl_parameters();
+        ObjectiveFunc obj_func(&p.get_ctl_observations(), &p.get_ctl_observation_info(), &p.get_prior_info());
+        KtJacProbe jac(fm);
+        std::mt19937 rgen(1);
+        QSqrtMatrix q_sqrt(&p.get_ctl_observation_info(), &p.get_prior_info());
+        DynamicRegularization regul;
+        regul.set_defaults();
+        Eigen::VectorXd r(2);
+        r << 1.0, 1.0;
+
+        auto upgrade = [&](double lambda)
+        {
+            jac.set_known(onames, pnames, jm, p0);
+            SVDSolver svd(p, fm, &obj_func, p.get_base_par_tran_seq(), jac, ofw, &pfm, parcov, &rgen);
+            svd.set_svd_package(PestppOptions::EIGEN);
+            Parameters frozen, upgrade_pars, del_pars, grad_pars;
+            svd.calc_lambda_upgrade_vec_JtQJ(jac, q_sqrt, regul, r, onames, p0, frozen, lambda,
+                upgrade_pars, del_pars, grad_pars);
+            Eigen::VectorXd u(2);
+            u << del_pars.get_rec("P1"), del_pars.get_rec("P2");
+            return u;
+        };
+        auto vstr = [](const Eigen::VectorXd& v)
+        {
+            stringstream ss;
+            ss << "(" << v(0) << ", " << v(1) << ")";
+            return ss.str();
+        };
+        auto right_u = [&](double lambda)
+        {
+            Eigen::MatrixXd n_mat = jm.transpose() * jm + lambda * Eigen::MatrixXd::Identity(2, 2);
+            Eigen::VectorXd u = n_mat.inverse() * (jm.transpose() * r);
+            return u;
+        };
+
+        // lambda 0: plain gauss-newton, u = (1, 10)
+        {
+            Eigen::VectorXd u = upgrade(0.0), right = right_u(0.0);
+            CHK(u.allFinite() && (u - right).cwiseAbs().maxCoeff() < 1.0e-8,
+                "lambda 0: upgrade should be (JtQJ)^-1 JtQr = " + vstr(right) + ", got " + vstr(u));
+        }
+        // lambda 1: u = (1 / (1 + 1), 0.1 / (0.01 + 1)) = (0.5, 0.0990099)
+        {
+            Eigen::VectorXd u = upgrade(1.0), right = right_u(1.0);
+            CHK(u.allFinite() && (u - right).cwiseAbs().maxCoeff() < 1.0e-8,
+                "lambda 1: upgrade should be (JtQJ + lambda I)^-1 JtQr = " + vstr(right) + ", got " + vstr(u) +
+                " (singular values are scaled by 1 + sqrt(lambda)) (SVDSolver.cpp:720)");
+        }
+        fm.close_file("svd");
+        fm.close_file("rec");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("glm_normal_form(ident) check threw: ") + e.what());
+    }
+    flog.close();
+    kt_cleanup(name);
+    remove((name + ".svd").c_str());
+}
+
+// split slope analysis: with three runs the two one-sided slopes are compared and, if they
+// differ by more than splitreldiff (relative to the smaller one), the smaller slope is used.
+// the relative difference is divided by the signed smaller slope, so it is negative whenever
+// that slope is negative and the test never fires.  the same three runs with the outputs
+// negated must give the same derivative with the sign changed
+static void test_rev_glm_split_slope_sign()
+{
+    cout << "[split slope analysis treats falling and rising outputs alike]" << endl;
+    string name = "selftest_rev_glm_split";
+    kt_write_pst(name, { "p1 none relative 1.0 -100.0 100.0 pg 1.0 0.0 1" },
+                 {}, { "o1 0.0 1.0 og" }, { "og" }, {});
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    try
+    {
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // splitthresh 1.0, splitreldiff 0.5
+        ParameterGroupRec rec("PG", "RELATIVE", 0.1, 0.0, "ALWAYS_3", 1.0, "PARABOLIC", 1.0, 0.5);
+        ParameterGroupInfo gi;
+        gi.insert_group("PG", rec);
+        gi.insert_parameter_link("P1", "PG");
+        RevGlmJacProbe jac(fm);
+        jac.set_obs_names({ "O1" });
+        // runs at p = 0.9, 1.0, 1.1.  slopes are -1 (0.9 to 1.0) and -10 (1.0 to 1.1)
+        vector<double> pvals{ 0.9, 1.0, 1.1 };
+        vector<double> ovals{ 1.1, 1.0, 0.0 };
+        auto deriv = [&](double sign)
+        {
+            list<JacobianRun> runs;
+            for (int i = 0; i < 3; i++)
+                runs.push_back(JacobianRun(vector<double>{ sign * ovals[i] }, Parameters(), pvals[i]));
+            vector<Eigen::Triplet<double> > t = jac.p_calc_derivative("P1", 1.0, runs, gi, p.get_prior_info(), true);
+            return t.size() == 1 ? t[0].value() : 0.0;
+        };
+        double d_fall = deriv(1.0), d_rise = deriv(-1.0);
+        stringstream ss;
+        ss << "falling output " << d_fall << ", rising output " << d_rise;
+        CHK(abs(d_rise - 1.0) < 1.0e-8, "rising output: slopes 1 and 10 differ by more than splitreldiff, the smaller (1) is used: " + ss.str());
+        CHK(abs(d_fall + d_rise) < 1.0e-8,
+            "the same runs with the outputs negated should give equal and opposite derivatives (-1 and 1), got " +
+            ss.str() + " (Jacobian.cpp:617)");
+        fm.close_file("rec");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("split slope check threw: ") + e.what());
+    }
+    flog.close();
+    kt_cleanup(name);
+}
+
+// inctyp rel_to_max: the increment is derinc times the largest absolute value in the group.
+// the control file is read without complaint but the increment code only knows absolute and
+// relative, so the increment is 0 and the "perturbed" run is the base run again.  group
+// rel_to_max with derinc 0.01, pars 100 and 1: the increment is 1.0 for both.  refusing the
+// control file would also do
+static void test_rev_glm_inctyp_rel_to_max()
+{
+    cout << "[inctyp rel_to_max gives a usable increment or is refused]" << endl;
+    string name = "selftest_rev_glm_reltomax";
+    kt_write_pst(name, { "p1 none relative 100.0 -1000.0 1000.0 pg 1.0 0.0 1",
+                         "p2 none relative 1.0 -1000.0 1000.0 pg 1.0 0.0 1" },
+                 {}, { "o1 0.0 1.0 og" }, { "og" }, {});
+    {
+        // kt_write_pst writes a relative group, so change the group line by hand
+        ifstream fin(name + ".pst");
+        stringstream buf;
+        buf << fin.rdbuf();
+        fin.close();
+        string txt = buf.str();
+        string from = "pg relative 0.01", to = "pg rel_to_max 0.01";
+        size_t pos = txt.find(from);
+        if (pos != string::npos)
+            txt.replace(pos, from.size(), to);
+        ofstream fout(name + ".pst");
+        fout << txt;
+    }
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    bool refused = false;
+    string inctyp = "?";
+    double inc1 = -999.0, inc2 = -999.0;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        try
+        {
+            kt_load(p, name, frec);
+            p.check_inputs(frec);
+        }
+        catch (const exception&) { refused = true; }
+        if (!refused)
+        {
+            inctyp = p.get_base_group_info().get_group_rec("P1").inctyp;
+            RevGlmJacProbe jac(fm);
+            Parameters numeric_pars = p.get_base_par_tran_seq().ctl2numeric_cp(p.get_ctl_parameters());
+            double new_par = 0.0;
+            jac.p_forward_diff("P1", numeric_pars, p.get_base_group_info(), p.get_ctl_parameter_info(),
+                p.get_base_par_tran_seq(), new_par);
+            inc1 = abs(new_par - numeric_pars.get_rec("P1"));
+            jac.p_forward_diff("P2", numeric_pars, p.get_base_group_info(), p.get_ctl_parameter_info(),
+                p.get_base_par_tran_seq(), new_par);
+            inc2 = abs(new_par - numeric_pars.get_rec("P2"));
+        }
+        fm.close_file("rec");
+        cout.rdbuf(old);
+        stringstream ss;
+        ss << "inctyp read as '" << inctyp << "', increments p1 (100): " << inc1 << ", p2 (1): " << inc2;
+        CHK(refused || ((abs(inc1 - 1.0) < 1.0e-10) && (abs(inc2 - 1.0) < 1.0e-10)),
+            "rel_to_max with derinc 0.01 and a largest group value of 100 should give an increment of 1.0 for "
+            "both pars (or the control file should be refused), got " + ss.str() + " (Jacobian.cpp:824)");
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, string("rel_to_max check threw: ") + e.what());
+    }
+    flog.close();
+    kt_cleanup(name);
+}
+
+// ---- checks for the opt / constraints / sen code review findings ------------------------
+
+// result of a small in-process pestpp-opt run
+struct RevOptRes
+{
+    string err;
+    int slp_iter = -1;
+    map<string, double> best;
+    // modelled column of the <case>.1.est.rei file
+    map<string, double> est;
+    // the convergence numbers written to the rec file, one per lp iteration
+    vector<double> dv_change, con_change;
+    // the rec file says the lp was infeasible
+    bool infeasible = false;
+};
+
+// write the control file, run lp iterations until opt says stop, read back what the checks
+// need and remove the files
+static RevOptRes rev_opt_run(const string& name, const vector<string>& grp_lines, const vector<string>& par_lines,
+    const vector<string>& obs_groups, const vector<string>& obs_lines, const vector<string>& opts, int noptmax,
+    std::function<void(Parameters&, Observations&)> model)
+{
+    RevOptRes res;
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << par_lines.size() << " " << obs_lines.size() << " " << grp_lines.size() << " 0 " << obs_groups.size() << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << noptmax << " 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl;
+        for (auto& l : grp_lines) f << l << endl;
+        f << "* parameter data" << endl;
+        for (auto& l : par_lines) f << l << endl;
+        f << "* observation groups" << endl;
+        for (auto& l : obs_groups) f << l << endl;
+        f << "* observation data" << endl;
+        for (auto& l : obs_lines) f << l << endl;
+        f << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+        for (auto& l : opts) f << l << endl;
+    }
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        fm.open_ofile_ext("rst");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        Covariance parcov;
+        // left alone if an iteration throws, as in test_opt_ext_var_column_order
+        sequentialLP* slp = new sequentialLP(p, &rm, parcov, &fm, ofw, pfm);
+        try
+        {
+            int n = 0;
+            while ((!slp->should_terminate()) && (n < noptmax + 2))
+            {
+                slp->solve_iteration();
+                n++;
+            }
+            res.slp_iter = slp->get_slp_iter();
+            for (auto& pn : p.get_ctl_ordered_par_names())
+                res.best[pn] = slp->get_best_pars().get_rec(pn);
+        }
+        catch (const exception& e)
+        {
+            res.err = e.what();
+        }
+        if (res.err.empty())
+            delete slp;
+        fm.close_file("rst");
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        res.err = string("setup threw: ") + e.what();
+    }
+    cout.rdbuf(old);
+    {
+        ifstream fin(name + ".1.est.rei");
+        string line;
+        while (getline(fin, line))
+        {
+            vector<string> tokens;
+            pest_utils::tokenize(pest_utils::upper_cp(line), tokens);
+            if ((tokens.size() >= 4) && ((tokens[0] == "O1") || (tokens[0] == "O2")))
+            {
+                double v;
+                try { pest_utils::convert_ip(tokens[3], v); }
+                catch (...) { continue; }
+                res.est[tokens[0]] = v;
+            }
+        }
+    }
+    {
+        ifstream fin(name + ".rec");
+        string line;
+        while (getline(fin, line))
+        {
+            size_t pos = line.find(':');
+            if (line.find("primal solution infeasible") != string::npos)
+                res.infeasible = true;
+            if (pos == string::npos)
+                continue;
+            try
+            {
+                if (line.find("-->scaled max decision variable change:") != string::npos)
+                    res.dv_change.push_back(stod(line.substr(pos + 1)));
+                else if (line.find("scaled  max constraint change:") != string::npos)
+                    res.con_change.push_back(stod(line.substr(pos + 1)));
+            }
+            catch (...) {}
+        }
+    }
+    kt_remove_prefix(name);
+    return res;
+}
+
+// finding 1: an equality constraint adds two entries to the lp row bound vectors (a free
+// pair, then the real pair), so the equality row is left free and every row after it gets
+// the bounds of the row before.  o1 = q1 + q2 must equal 6 (group e_c) and o2 = q1 <= 4
+static void test_rev_opt_equality_row_bounds()
+{
+    cout << "[opt: an equality constraint gets one pair of lp row bounds, both at its residual]" << endl;
+    string name = "selftest_rev_opteq";
+    // the bound vectors themselves, at q1 = q2 = 1: o1 is 2 (residual 4), o2 is 1 (residual 3)
+    try
+    {
+        kt_write_pst(name, { "q1 none relative 1.0 0.0 100.0 pg 1.0 0.0 1",
+                             "q2 none relative 1.0 0.0 100.0 pg 1.0 0.0 1" },
+                     {}, { "o1 6.0 1.0 e_c", "o2 4.0 1.0 l_c" }, { "e_c", "l_c" }, {},
+                     { "++opt_dec_var_groups(pg)" });
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        OutputFileWriter ofw(fm, p);
+        Constraints c(p, &fm, ofw, pfm);
+        vector<string> dv_names{ "Q1", "Q2" };
+        double dbl_max = numeric_limits<double>::max();
+        c.initialize(dv_names, dbl_max);
+        Parameters pars = p.get_ctl_parameters();
+        Observations sim;
+        sim.insert("O1", 2.0);
+        sim.insert("O2", 1.0);
+        pair<vector<double>, vector<double>> b = c.get_constraint_bound_vectors(pars, sim, true);
+        // the dec var bounds are added as prior information constraints, so there are more
+        // rows than the two obs constraints: one pair of bounds for each of them
+        int nrow = c.num_constraints();
+        CHK((c.num_obs_constraints() == 2) && ((int)b.first.size() == nrow) && ((int)b.second.size() == nrow),
+            "o1 (equality), o2 (less_than) and the dec var bound rows make " + to_string(nrow) +
+            " lp rows, so there should be " + to_string(nrow) + " lower and upper row bounds, got " +
+            to_string(b.first.size()) + " and " + to_string(b.second.size()) + " (constraints.cpp:1961)");
+        if ((b.first.size() >= 2) && (b.second.size() >= 2))
+        {
+            stringstream ss;
+            ss << "row 0 [" << b.first[0] << ", " << b.second[0] << "], row 1 [" << b.first[1] << ", " << b.second[1] << "]";
+            CHK((b.first[0] == 4.0) && (b.second[0] == 4.0),
+                "equality row o1 should have lower = upper = 4 (6 - 2), got " + ss.str());
+            CHK((b.first[1] == -dbl_max) && (b.second[1] == 3.0),
+                "less_than row o2 should have lower = -max and upper = 3 (4 - 1), got " + ss.str());
+        }
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("bound vector check threw: ") + e.what());
+    }
+    kt_remove_prefix(name);
+
+    // and through one lp iteration
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("Q1") + pars.get_rec("Q2"));
+        obs.update_rec("O2", pars.get_rec("Q1"));
+    };
+    RevOptRes r = rev_opt_run(name + "_lp", { "pg absolute 0.1 0.0 switch 2.0 parabolic" },
+        { "q1 none relative 1.0 0.0 100.0 pg 1.0 0.0 1", "q2 none relative 1.0 0.0 100.0 pg 1.0 0.0 1" },
+        { "e_c", "l_c" }, { "o1 6.0 1.0 e_c", "o2 4.0 1.0 l_c" },
+        { "++opt_dec_var_groups(pg)", "++opt_direction(max)" }, 1, model);
+    CHK(r.err.empty() && (r.best.size() == 2), "opt run with an equality constraint should finish: " + r.err);
+    if (r.err.empty() && (r.best.size() == 2))
+    {
+        // with the row bounds shifted the lp is infeasible, opt stops and the dec vars stay at 1
+        double q1 = r.best["Q1"], q2 = r.best["Q2"];
+        CHK((abs(q1 + q2 - 6.0) < 1.0e-6) && (q1 <= 4.0 + 1.0e-6),
+            "maximize q1 + q2 with o1 = q1 + q2 = 6 and o2 = q1 <= 4: expected q1 + q2 = 6 and q1 <= 4, got q1 = " +
+            to_string(q1) + ", q2 = " + to_string(q2) + " (q1 + q2 = " + to_string(q1 + q2) + "), " +
+            (r.infeasible ? "the lp was infeasible" : "the lp was feasible"));
+    }
+}
+
+// finding 2: the lp solution is already the change in each dec var, but the convergence
+// check uses |change - current value| as the change, so it never goes to zero and opt only
+// stops on the objective stagnation check.  q1 goes 1 -> 5 in iteration 1 (o1 = q1 <= 5),
+// q2 sits at its upper bound of 1000, so iteration 2 changes nothing and should converge
+static void test_rev_opt_dec_var_change_convergence()
+{
+    cout << "[opt: convergence check uses the dec var change, not change minus current value]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("Q1"));
+        obs.update_rec("O2", pars.get_rec("Q2"));
+    };
+    RevOptRes r = rev_opt_run("selftest_rev_optconv", { "pg absolute 0.1 0.0 switch 2.0 parabolic" },
+        { "q1 none relative 1.0 0.0 100.0 pg 1.0 0.0 1", "q2 none relative 1000.0 0.0 1000.0 pg 1.0 0.0 1" },
+        { "l_c" }, { "o1 5.0 1.0 l_c", "o2 5000.0 1.0 l_c" },
+        { "++opt_dec_var_groups(pg)", "++opt_direction(max)" }, 6, model);
+    CHK(r.err.empty() && (r.best.size() == 2), "opt run should finish: " + r.err);
+    if ((!r.err.empty()) || (r.best.size() != 2))
+        return;
+    CHK((abs(r.best["Q1"] - 5.0) < 1.0e-6) && (abs(r.best["Q2"] - 1000.0) < 1.0e-6),
+        "best dec vars are q1 = 5 and q2 = 1000, got " + to_string(r.best["Q1"]) + " and " + to_string(r.best["Q2"]));
+    CHK(r.dv_change.size() >= 2, "the rec file has a convergence check for at least 2 iterations, found " +
+        to_string(r.dv_change.size()));
+    if (r.dv_change.size() >= 2)
+        CHK(abs(r.dv_change[1]) < 1.0e-6,
+            "iteration 2 does not move q1 or q2, so the scaled max dec var change should be 0, got " +
+            to_string(r.dv_change[1]) + " (sequential_lp.cpp:1016)");
+    CHK(r.slp_iter == 2, "opt should converge at lp iteration 2 (nothing changes), it stopped at iteration " +
+        to_string(r.slp_iter) + " after " + to_string(r.dv_change.size()) + " convergence checks");
+
+    // the constraint change is divided by whatever was left in a work variable by the dec
+    // var loop (the current value of the last dec var), not by the size of the constraint
+    // values.  same problem but o2 = q2 / 1000: o1 goes 1 -> 5 and the constraint values are
+    // all <= 5, so the scaled change in iteration 1 is 4 / 5 (or 4 / 1), not 4 / 1000
+    auto model2 = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("Q1"));
+        obs.update_rec("O2", 0.001 * pars.get_rec("Q2"));
+    };
+    RevOptRes r2 = rev_opt_run("selftest_rev_optconv2", { "pg absolute 0.1 0.0 switch 2.0 parabolic" },
+        { "q1 none relative 1.0 0.0 100.0 pg 1.0 0.0 1", "q2 none relative 1000.0 0.0 1000.0 pg 1.0 0.0 1" },
+        { "l_c" }, { "o1 5.0 1.0 l_c", "o2 5.0 1.0 l_c" },
+        { "++opt_dec_var_groups(pg)", "++opt_direction(max)" }, 1, model2);
+    CHK(r2.err.empty() && (r2.con_change.size() >= 1), "opt run with o2 = q2 / 1000 should finish: " + r2.err);
+    if (r2.err.empty() && (r2.con_change.size() >= 1))
+        CHK(r2.con_change[0] >= 0.8 - 1.0e-6,
+            "o1 goes from 1 to 5 and no constraint value is above 5, so the scaled max constraint change "
+            "should be at least 4 / 5 = 0.8, got " + to_string(r2.con_change[0]) + " (sequential_lp.cpp:1103)");
+}
+
+// finding 3: the estimated constraint values after the lp solve multiply the response matrix
+// (regular dec var columns first, external ones as zero columns at the end) by the dec var
+// changes in control file order.  with the external dec var cost before q1 and q2, q1 goes
+// 1 -> 5 and q2 goes 1 -> 3, so the estimated o1 = 2 q1 is 10 and o2 = q2 is 3
+static void test_rev_opt_est_obs_ext_var_order()
+{
+    cout << "[opt: estimated constraint values with an external dec var listed first]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", 2.0 * pars.get_rec("Q1"));
+        obs.update_rec("O2", pars.get_rec("Q2"));
+    };
+    RevOptRes r = rev_opt_run("selftest_rev_optest", { "ext absolute 0.1 0.0 switch 2.0 parabolic", "dv absolute 0.1 0.0 switch 2.0 parabolic" },
+        { "cost none relative 0.5 0.0 1.0 ext 1.0 0.0 1", "q1 none relative 1.0 0.0 100.0 dv 1.0 0.0 1",
+          "q2 none relative 1.0 0.0 100.0 dv 1.0 0.0 1" },
+        { "l_c" }, { "o1 10.0 1.0 l_c", "o2 3.0 1.0 l_c" },
+        { "++opt_dec_var_groups(dv)", "++opt_ext_var_groups(ext)", "++opt_direction(max)" }, 1, model);
+    CHK(r.err.empty() && (r.best.size() == 3), "opt run with cost first should finish: " + r.err);
+    if ((!r.err.empty()) || (r.best.size() != 3))
+        return;
+    CHK((abs(r.best["Q1"] - 5.0) < 1.0e-6) && (abs(r.best["Q2"] - 3.0) < 1.0e-6),
+        "the lp gives q1 = 5 and q2 = 3, got " + to_string(r.best["Q1"]) + " and " + to_string(r.best["Q2"]));
+    bool found = (r.est.find("O1") != r.est.end()) && (r.est.find("O2") != r.est.end());
+    CHK(found, "the .1.est.rei file has rows for o1 and o2");
+    if (found)
+        CHK((abs(r.est["O1"] - 10.0) < 1.0e-6) && (abs(r.est["O2"] - 3.0) < 1.0e-6),
+            "estimated constraint values in the .1.est.rei file should be o1 = 10 and o2 = 3, got o1 = " +
+            to_string(r.est["O1"]) + ", o2 = " + to_string(r.est["O2"]) + " (sequential_lp.cpp:1046)");
+}
+
+// finding 4: pestpp-sen's sum of products with missing values keeps a running mean, but
+// divides each update by the position in the vector instead of the number of values used
+// so far.  2*2 + 4*4 + 1*1 + 3*3 + 5*5 = 55 from 5 values
+static void test_rev_sen_sum_of_prod_missing()
+{
+    cout << "[sen: sum of products skipping a missing value]" << endl;
+    double missing = -9999.0;
+    vector<double> y{ missing, 2.0, 4.0, 1.0, 3.0, 5.0 };
+    pair<double, size_t> r = sum_of_prod_missing_data(y, y, missing);
+    CHK(r.second == 5, "5 values are not missing, got n = " + to_string(r.second));
+    CHK(abs(r.first - 55.0) < 1.0e-9, "sum of y*y over the 5 values present should be 55, got " +
+        to_string(r.first) + " (Stats.cpp:117)");
+    // nothing missing: this one is right as it is
+    vector<double> y2{ 2.0, 4.0, 1.0, 3.0, 5.0 };
+    r = sum_of_prod_missing_data(y2, y2, missing);
+    CHK((r.second == 5) && (abs(r.first - 55.0) < 1.0e-9), "with nothing missing the sum is 55, got " + to_string(r.first));
+}
+
+// one morris trajectory for one par p1 in [0, 10] with o1 = p1 (obsval 0, weight 1), 4
+// levels, pooled obs sensitivities on: two runs, 20/3 apart
+struct RevMorrisRes
+{
+    string err;
+    // p1 of the first and second run
+    double p_run0 = -1.0e30, p_run1 = -1.0e30;
+    // scaled_sen column of the .mos file
+    string scaled_sen;
+    // first data row of the .raw.csv file, under its header names
+    map<string, double> raw;
+};
+
+static RevMorrisRes rev_morris_run(const string& name)
+{
+    RevMorrisRes res;
+    kt_write_pst(name, { "p1 none relative 5.0 0.0 10.0 pg 1.0 0.0 1" }, {}, { "o1 0.0 1.0 og" }, { "og" }, {});
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("P1"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.check_inputs(frec);
+        ParamTransformSeq pts(p.get_base_par_tran_seq());
+        ObjectiveFunc obj_func(&(p.get_ctl_observations()), &(p.get_ctl_observation_info()), &(p.get_prior_info()));
+        ModelRun model_run(&obj_func, p.get_ctl_observations());
+        MorrisMethod m(p, fm, &obj_func, pts, 4, 1, 4.0 / 6.0, true, false,
+            GsaAbstractBase::PARAM_DIST::uniform, 1);
+        // as pestpp-sen does: with no .pgp file each obs group is its own pool group
+        m.process_pooled_var_file();
+        m.set_seed(p.get_pestpp_options().get_random_seed());
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(pts.ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        rm.reinitialize();
+        m.assemble_runs(rm);
+        rm.run();
+        m.calc_sen(rm, model_run);
+        Parameters pars;
+        Observations obs;
+        if (rm.get_run(0, pars, obs))
+            res.p_run0 = pars.get_rec("P1");
+        if (rm.get_run(1, pars, obs))
+            res.p_run1 = pars.get_rec("P1");
+    }
+    catch (const exception& e)
+    {
+        res.err = e.what();
+    }
+    cout.rdbuf(old);
+    {
+        ifstream fin(name + ".mos");
+        string line;
+        getline(fin, line);
+        if (getline(fin, line))
+        {
+            vector<string> tok;
+            pest_utils::tokenize(line, tok, ",");
+            if (tok.size() == 7)
+                res.scaled_sen = pest_utils::strip_cp(tok[6]);
+        }
+    }
+    {
+        ifstream fin(name + ".raw.csv");
+        string header, line;
+        getline(fin, header);
+        if (getline(fin, line))
+        {
+            vector<string> h, tok;
+            pest_utils::tokenize(header, h, ",");
+            pest_utils::tokenize(line, tok, ",");
+            if (h.size() == tok.size())
+                for (size_t i = 1; i < h.size(); i++)
+                {
+                    try { res.raw[pest_utils::strip_cp(h[i])] = stod(tok[i]); }
+                    catch (...) {}
+                }
+        }
+    }
+    kt_remove_prefix(name);
+    return res;
+}
+
+// finding 5: after the loop over runs, the last run's outputs should be added to the obs
+// statistics, but the one before it is added again.  with two runs o1 then has two equal
+// samples and a standard deviation of 0, and scaled_sen (mean |sen| * par stdev / obs stdev)
+// is inf.  it should be 1 * (10 / sqrt(12)) / ((20/3) / sqrt(2)) = 0.6124
+static void test_rev_sen_morris_last_run_obs_stats()
+{
+    cout << "[morris: the last run is in the obs statistics used to scale obs sensitivities]" << endl;
+    RevMorrisRes r = rev_morris_run("selftest_rev_morris5");
+    CHK(r.err.empty(), "morris run should finish: " + r.err);
+    CHK(!r.scaled_sen.empty(), "the .mos file has a row for p1 and o1");
+    if (r.scaled_sen.empty())
+        return;
+    double v = numeric_limits<double>::quiet_NaN();
+    try { v = stod(r.scaled_sen); }
+    catch (...) {}
+    double expected = (10.0 / sqrt(12.0)) / ((20.0 / 3.0) / sqrt(2.0));
+    CHK(isfinite(v) && (abs(v - expected) < 1.0e-3),
+        "scaled_sen for p1 and o1 in the .mos file should be " + to_string(expected) + ", got " + r.scaled_sen +
+        " (MorrisMethod.cpp:537)");
+}
+
+// finding 6: the .raw.csv header says phi_0,phi_1,par_0,par_1 but each row is written as
+// phi1,phi0,p1,p0.  run 0 is the start of the trajectory, so par_0 should be its p1 value
+// and phi_0 its phi (p1 squared here)
+static void test_rev_sen_morris_raw_column_order()
+{
+    cout << "[morris: raw csv columns match their header]" << endl;
+    RevMorrisRes r = rev_morris_run("selftest_rev_morris6");
+    CHK(r.err.empty(), "morris run should finish: " + r.err);
+    bool found = (r.raw.find("par_0") != r.raw.end()) && (r.raw.find("par_1") != r.raw.end()) &&
+        (r.raw.find("phi_0") != r.raw.end()) && (r.raw.find("phi_1") != r.raw.end());
+    CHK(found && (r.p_run0 > -1.0e29) && (r.p_run1 > -1.0e29), "the .raw.csv file has a row with phi_0, phi_1, par_0 and par_1");
+    if (!found)
+        return;
+    CHK(abs(r.p_run0 - r.p_run1) > 1.0, "the two runs have different p1 values: " + to_string(r.p_run0) + " and " + to_string(r.p_run1));
+    CHK((abs(r.raw["par_0"] - r.p_run0) < 1.0e-4) && (abs(r.raw["par_1"] - r.p_run1) < 1.0e-4),
+        "par_0 and par_1 should be p1 of the first and second run (" + to_string(r.p_run0) + ", " + to_string(r.p_run1) +
+        "), got par_0 = " + to_string(r.raw["par_0"]) + ", par_1 = " + to_string(r.raw["par_1"]) + " (MorrisMethod.cpp:508)");
+    CHK((abs(r.raw["phi_0"] - r.p_run0 * r.p_run0) < 1.0e-3) && (abs(r.raw["phi_1"] - r.p_run1 * r.p_run1) < 1.0e-3),
+        "phi_0 and phi_1 should be phi of the first and second run (" + to_string(r.p_run0 * r.p_run0) + ", " +
+        to_string(r.p_run1 * r.p_run1) + "), got phi_0 = " + to_string(r.raw["phi_0"]) + ", phi_1 = " + to_string(r.raw["phi_1"]));
+}
+
+// finding 7: the stack value used for a less_than constraint is at index int(risk * n) of the
+// sorted stack and for a greater_than constraint at int((1 - risk) * n).  these are not
+// mirror positions: with 20 stack values spread evenly about the simulated value and risk
+// 0.95 they are 19 (the highest) and 1 (the second lowest), so the two shifts differ in size
+static void test_rev_opt_stack_risk_index_mirror()
+{
+    cout << "[stack-based chances: less_than and greater_than shifts mirror each other]" << endl;
+    string name = "selftest_rev_stackidx";
+    try
+    {
+        kt_write_pst(name, { "x1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                             "u1 none relative 1.0 0.5 1.5 pu 1.0 0.0 1" },
+                     {}, { "cl 20.0 1.0 l_c", "cg 0.0 1.0 g_c" }, { "l_c", "g_c" }, {},
+                     { "++opt_risk(0.95)", "++opt_stack_size(20)", "++opt_dec_var_groups(pg)" });
+        {
+            // kt_write_pst writes one par group, so add pu by hand
+            ifstream fin(name + ".pst");
+            stringstream ss;
+            string line;
+            while (getline(fin, line))
+            {
+                if (line == "2 2 1 0 2")
+                    line = "2 2 2 0 2";
+                ss << line << endl;
+                if (line == "pg relative 0.01 0.0 switch 2.0 parabolic")
+                    ss << "pu relative 0.01 0.0 switch 2.0 parabolic" << endl;
+            }
+            fin.close();
+            ofstream fout(name + ".pst");
+            fout << ss.str();
+        }
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        OutputFileWriter ofw(fm, p);
+        Constraints c(p, &fm, ofw, pfm);
+        vector<string> dv_names{ "X1" };
+        c.initialize(dv_names, numeric_limits<double>::max());
+        CHK(c.get_use_chance() && !c.get_use_fosm(), "stack-based chances are in use");
+
+        std::mt19937 rgen(3);
+        vector<string> rnames, onames{ "CL", "CG" };
+        Eigen::MatrixXd sm(20, 2);
+        for (int i = 0; i < 20; i++)
+        {
+            rnames.push_back("S" + to_string(i));
+            sm(i, 0) = 10.0 - 0.95 + 0.1 * i;
+            sm(i, 1) = 10.0 - 0.95 + 0.1 * i;
+        }
+        ObservationEnsemble stack(&p, &rgen, sm, rnames, onames);
+        Observations sim;
+        sim.insert("CL", 10.0);
+        sim.insert("CG", 10.0);
+        Observations shifted = c.get_chance_shifted_constraints(sim, stack, 0.95);
+        double lt_shift = shifted.get_rec("CL") - 10.0, gt_shift = shifted.get_rec("CG") - 10.0;
+        CHK((lt_shift > 0.0) && (gt_shift < 0.0), "less_than shifts up and greater_than shifts down, got " +
+            to_string(lt_shift) + " and " + to_string(gt_shift));
+        CHK(abs(lt_shift + gt_shift) < 1.0e-9,
+            "20 stack values spread evenly about the simulated value, risk 0.95: the less_than and greater_than "
+            "shifts should be equal and opposite, got " + to_string(lt_shift) + " and " + to_string(gt_shift) +
+            " (constraints.cpp:1806)");
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("stack shift check threw: ") + e.what());
+    }
+    kt_remove_prefix(name);
+}
+
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -11579,6 +12486,20 @@ int main()
     run_test(test_rev_util_orgfmt_big_index, "test_rev_util_orgfmt_big_index");
     run_test(test_rev_util_bool_arg_short_forms, "test_rev_util_bool_arg_short_forms");
     run_test(test_rev_util_parchglim_check, "test_rev_util_parchglim_check");
+    run_test(test_rev_glm_facorig_proposed_value, "test_rev_glm_facorig_proposed_value");
+    run_test(test_rev_glm_nphinored_count, "test_rev_glm_nphinored_count");
+    run_test(test_rev_glm_nrelpar_count, "test_rev_glm_nrelpar_count");
+    run_test(test_rev_glm_phiredstp_scale, "test_rev_glm_phiredstp_scale");
+    run_test(test_rev_glm_ident_lambda, "test_rev_glm_ident_lambda");
+    run_test(test_rev_glm_split_slope_sign, "test_rev_glm_split_slope_sign");
+    run_test(test_rev_glm_inctyp_rel_to_max, "test_rev_glm_inctyp_rel_to_max");
+    run_test(test_rev_opt_equality_row_bounds, "test_rev_opt_equality_row_bounds");
+    run_test(test_rev_opt_dec_var_change_convergence, "test_rev_opt_dec_var_change_convergence");
+    run_test(test_rev_opt_est_obs_ext_var_order, "test_rev_opt_est_obs_ext_var_order");
+    run_test(test_rev_sen_sum_of_prod_missing, "test_rev_sen_sum_of_prod_missing");
+    run_test(test_rev_sen_morris_last_run_obs_stats, "test_rev_sen_morris_last_run_obs_stats");
+    run_test(test_rev_sen_morris_raw_column_order, "test_rev_sen_morris_raw_column_order");
+    run_test(test_rev_opt_stack_risk_index_mirror, "test_rev_opt_stack_risk_index_mirror");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;
