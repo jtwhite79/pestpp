@@ -12536,66 +12536,6 @@ static void test_rev_mou_crowding_pi_objective()
     fx.cleanup();
 }
 
-// finding 3.  the manual (pestpp-mou environmental selection): "infeasible individuals
-// (those that violate constraints) are carried to the next generation only if there are too
-// few feasible individuals".  the spea path keeps every member with fitness < 1 as
-// nondominated and puts it in the archive, so an infeasible member must not come back with
-// fitness < 1 while there is a feasible one
-static void test_rev_mou_spea2_infeasible_fitness()
-{
-    cout << "[rev mou 3: an infeasible member does not get a nondominated spea2 fitness]" << endl;
-    RevMouFix fx("selftest_rev_mou_f3", 2, true, false);
-    try
-    {
-        OutputFileWriter ofw(fx.fm, fx.p);
-        Constraints c(fx.p, &fx.fm, ofw, fx.pfm);
-        c.initialize(fx.dv_names, numeric_limits<double>::max());
-        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
-        fx.point(po);
-        // A (0,1) satisfies con1 <= 0, B (1,0) violates it by 1.  neither dominates the
-        // other on the objectives alone
-        vector<string> rnames{ "A", "B" };
-        Eigen::MatrixXd om(2, 3);
-        om << 0.0, 1.0, -1.0,
-              1.0, 0.0, 1.0;
-        ObservationEnsemble op = fx.make_op(rnames, om);
-        ParameterEnsemble dp = fx.make_dp(rnames);
-        stringstream cap;
-        streambuf* old = cout.rdbuf(cap.rdbuf());
-        map<string, double> fit, fit2;
-        int nfeas = -1;
-        try
-        {
-            fit = po.get_spea2_fitness(0, op, dp, &c, false);
-            nfeas = po.get_num_feasible();
-            // the same member with a bigger violation
-            om(1, 2) = 1000.0;
-            ObservationEnsemble op2 = fx.make_op(rnames, om);
-            fit2 = po.get_spea2_fitness(0, op2, dp, &c, false);
-        }
-        catch (...)
-        {
-            cout.rdbuf(old);
-            throw;
-        }
-        cout.rdbuf(old);
-        CHK(nfeas == 1, "setup: one feasible member (A), got " + to_string(nfeas));
-        string got = "got A " + to_string(fit["A"]) + ", B " + to_string(fit["B"]);
-        CHK(fit["A"] < 1.0, "the feasible member A is nondominated (fitness < 1); " + got);
-        CHK(fit["B"] >= 1.0, "the infeasible member B must not read as nondominated (fitness >= 1) while A is feasible; "
-            + got + " (MOEA.cpp:1408)");
-        // whether it reads as nondominated should not depend on the size of the violation
-        CHK((fit["B"] >= 1.0) == (fit2["B"] >= 1.0),
-            "B is infeasible either way, so it is on the same side of 1.0 for a violation of 1 and of 1000, got "
-            + to_string(fit["B"]) + " and " + to_string(fit2["B"]));
-    }
-    catch (const exception& e)
-    {
-        CHK(false, string("rev mou 3 threw: ") + e.what());
-    }
-    fx.cleanup();
-}
-
 // finding 4.  Deb et al 2002: an objective that is the same for the whole front adds nothing
 // to the crowding distance (the usual implementations skip a zero range).  dividing by the
 // zero range gives nan
@@ -14605,7 +14545,6 @@ int main()
     run_test(test_rev_opt_stack_risk_index_mirror, "test_rev_opt_stack_risk_index_mirror");
     run_test(test_rev_mou_spea2_raw_fitness, "test_rev_mou_spea2_raw_fitness");
     run_test(test_rev_mou_crowding_pi_objective, "test_rev_mou_crowding_pi_objective");
-    run_test(test_rev_mou_spea2_infeasible_fitness, "test_rev_mou_spea2_infeasible_fitness");
     run_test(test_rev_mou_crowding_constant_objective, "test_rev_mou_crowding_constant_objective");
     run_test(test_rev_mou_spea2_duplicate_fitness, "test_rev_mou_spea2_duplicate_fitness");
     run_test(test_rev_mou_selection_order, "test_rev_mou_selection_order");

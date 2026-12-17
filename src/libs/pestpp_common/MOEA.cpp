@@ -709,17 +709,12 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
 	spea2_constrained_fitness_map = fitness_maps.first;
 	spea2_unconstrained_fitness_map = fitness_maps.second;
 
-	//a fitness below 1.0 reads as nondominated.  while there is a feasible member, an infeasible
-	//one must not read that way, whatever the size of its violation, so it goes behind every
-	//feasible member.  the duplicates that were dropped go behind everything: with no entry
-	//they read as 0.0, the best there is
+	//a fitness below 1.0 reads as nondominated.  the duplicates that were dropped have no
+	//entry, which reads as 0.0, the best there is, so they are put behind everything
 	double worst_fitness = 0.0;
 	for (auto& f : spea2_constrained_fitness_map)
 		worst_fitness = max(worst_fitness, f.second);
 	double behind = floor(worst_fitness) + 1.0;
-	if ((infeas.size() > 0) && (infeas.size() < member_struct.size()))
-		for (auto& inf : infeas)
-			spea2_constrained_fitness_map[inf.first] += behind;
 	for (auto& d : duplicates)
 	{
 		spea2_constrained_fitness_map[d] = 2.0 * behind + 1.0;

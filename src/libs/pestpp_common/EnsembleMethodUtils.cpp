@@ -9298,10 +9298,24 @@ UpgradeStatus EnsembleMethod::check_noniterative_shortcut(UpgradeContext& ctx)
 		//move the estimated states to the oe, which will then later be transferred back to the pe.
 		//the update ensemble is not run, so without this the oe still holds the forecast states
 		//and the update is lost when the simulated states go back into the pe at the end of the cycle
-		if (obs_dyn_state_names.size() > 0)
+		//only the states that are in the par ensemble can be moved this way.  where the pars
+		//being estimated are final states (linked to the initial states with state_par_link),
+		//the initial states are not in the par ensemble and get their values at the end of the cycle
+		vector<string> pe_var_names = pe.get_var_names();
+		set<string> s_pe_var_names(pe_var_names.begin(), pe_var_names.end());
+		vector<string> t_par_names, t_obs_names;
+		for (int i = 0; i < par_dyn_state_names.size() && i < obs_dyn_state_names.size(); i++)
+		{
+			if (s_pe_var_names.find(par_dyn_state_names[i]) != s_pe_var_names.end())
+			{
+				t_par_names.push_back(par_dyn_state_names[i]);
+				t_obs_names.push_back(obs_dyn_state_names[i]);
+			}
+		}
+		if (t_par_names.size() > 0)
 		{
 			const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
-			Eigen::MatrixXd mat = pe.get_eigen(oe.get_real_names(), par_dyn_state_names);
+			Eigen::MatrixXd mat = pe.get_eigen(oe.get_real_names(), t_par_names);
 			if (pe.get_trans_status() == ParameterEnsemble::transStatus::NUM)
 			{
 				Parameters base_pars = pest_scenario.get_ctl_parameters();
@@ -9309,12 +9323,12 @@ UpgradeStatus EnsembleMethod::check_noniterative_shortcut(UpgradeContext& ctx)
 				for (int i = 0; i < mat.rows(); i++)
 				{
 					Parameters pars = base_pars;
-					pars.update(par_dyn_state_names, mat.row(i));
+					pars.update(t_par_names, mat.row(i));
 					bts.numeric2ctl_ip(pars);
-					mat.row(i) = pars.get_data_eigen_vec(par_dyn_state_names);
+					mat.row(i) = pars.get_data_eigen_vec(t_par_names);
 				}
 			}
-			oe.replace_col_vals(obs_dyn_state_names, mat);
+			oe.replace_col_vals(t_obs_names, mat);
 		}
 		ph.update(oe, pe, weights);
         double best_mean = ph.get_representative_phi(L2PhiHandler::phiType::COMPOSITE);
