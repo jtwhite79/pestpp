@@ -1157,6 +1157,15 @@ void AutoAdaLocThread::work(int thread_id)
 			thres = bg_mean + (sign * sigma_dist * bg_std);
 			if (ies_verbose > 1)
 			{
+				//the background correlations for the csv: this par with the obs shifted
+				//(circularly) 1 to n-1 realizations.  they are a record only - the cutoff above
+				//uses the background mean and standard deviation in theory (0 and sqrt(1/(n-2)))
+				for (int k = 1; k < nreals; k++)
+				{
+					for (int i = 0; i < nreals; i++)
+						obs_ss_shift[i] = obs_ss[(i + k) % nreals];
+					bg_cc_vec[k - 1] = (par_ss.transpose() * obs_ss_shift)[0] * scale;
+				}
 				
 				while (true)
 				{

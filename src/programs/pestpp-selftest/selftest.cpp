@@ -12324,6 +12324,2109 @@ static void test_rev_opt_stack_risk_index_mirror()
 }
 
 
+// ---- review checks for pestpp-mou (MOEA.cpp) ---------------------------------------------
+// each one states what the published algorithm gives for a small hand-worked case
+
+// reach a few private MOEA members without touching MOEA.h, same trick as SqpPrivate above
+template<typename Tag, typename Tag::type M>
+struct MouPrivate { friend typename Tag::type mou_private(Tag) { return M; } };
+struct MouSelection { typedef vector<int> (MOEA::* type)(int, ParameterEnsemble&, MouMateType); friend type mou_private(MouSelection); };
+struct MouPbestDp { typedef ParameterEnsemble MOEA::* type; friend type mou_private(MouPbestDp); };
+struct MouPsoLineage { typedef map<string, string> MOEA::* type; friend type mou_private(MouPsoLineage); };
+template struct MouPrivate<MouSelection, &MOEA::selection>;
+template struct MouPrivate<MouPbestDp, &MOEA::pso_pbest_dp>;
+template struct MouPrivate<MouPsoLineage, &MOEA::current_pso_lineage_map>;
+
+// a control file with two dec vars (x1, x2 in 0 to 10), nobj observation objectives
+// obj1..objN (all minimised), optionally a less-than constraint con1 <= 0 and optionally a
+// prior information objective pi_obj = x1, plus everything ParetoObjectives needs
+struct RevMouFix
+{
+    string name;
+    ofstream flog;
+    PerformanceLog pfm;
+    FileManager fm;
+    Pest p;
+    std::mt19937 rgen;
+    vector<string> dv_names, onames, obj_names, obs_obj_names, pi_obj_names, empty;
+    map<string, double> obj_dir_mult;
+    map<string, string> ppd_obj_to_sd;
+
+    static const string& write_pst(const string& name, int nobj, bool with_con, bool with_pi)
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 " << nobj + (with_con ? 1 : 0) << " 1 " << (with_pi ? 1 : 0) << " " << 1 + (with_con ? 1 : 0) + (with_pi ? 1 : 0) << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "0 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "dv relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x1 none relative 0.5 0.0 10.0 dv 1.0 0.0 1" << endl
+          << "x2 none relative 0.5 0.0 10.0 dv 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "l_obj" << endl;
+        if (with_con) f << "l_con" << endl;
+        if (with_pi) f << "l_pi" << endl;
+        f << "* observation data" << endl;
+        for (int i = 1; i <= nobj; i++)
+            f << "obj" << i << " 0.0 1.0 l_obj" << endl;
+        if (with_con) f << "con1 0.0 1.0 l_con" << endl;
+        f << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+        if (with_pi)
+            f << "* prior information" << endl
+              << "pi_obj 1.0 * x1 = 0.0 1.0 l_pi" << endl;
+        return name;
+    }
+
+    RevMouFix(const string& _name, int nobj, bool with_con, bool with_pi)
+        : name(_name), flog(_name + "_perf.log"), pfm(flog), fm(write_pst(_name, nobj, with_con, with_pi)), rgen(11)
+    {
+        ofstream& frec = fm.open_ofile_ext("rec");
+        ifstream fin(name + ".pst");
+        p.process_ctl_file(fin, name + ".pst", frec);
+        dv_names = { "X1", "X2" };
+        for (int i = 1; i <= nobj; i++)
+        {
+            string o = "OBJ" + to_string(i);
+            onames.push_back(o);
+            obj_names.push_back(o);
+            obs_obj_names.push_back(o);
+            obj_dir_mult[o] = 1.0;
+        }
+        if (with_con)
+            onames.push_back("CON1");
+        if (with_pi)
+        {
+            obj_names.push_back("PI_OBJ");
+            pi_obj_names.push_back("PI_OBJ");
+            obj_dir_mult["PI_OBJ"] = 1.0;
+        }
+    }
+
+    void point(ParetoObjectives& po)
+    {
+        po.set_prob_pareto(false);
+        po.set_pointers(obj_names, obs_obj_names, empty, pi_obj_names, empty, obj_dir_mult, ppd_obj_to_sd);
+    }
+
+    // rows of om are members, columns are onames.  the dec vars are filled from dvals when
+    // given (one row per member), otherwise with values that differ for every member
+    ObservationEnsemble make_op(const vector<string>& rnames, const Eigen::MatrixXd& om)
+    {
+        return ObservationEnsemble(&p, &rgen, om, rnames, onames);
+    }
+    ParameterEnsemble make_dp(const vector<string>& rnames, Eigen::MatrixXd dvals = Eigen::MatrixXd())
+    {
+        if (dvals.rows() == 0)
+        {
+            dvals.resize(rnames.size(), 2);
+            for (int i = 0; i < (int)rnames.size(); i++)
+            {
+                dvals(i, 0) = 0.1 + 0.1 * i;
+                dvals(i, 1) = 0.2 + 0.1 * i;
+            }
+        }
+        return ParameterEnsemble(&p, &rgen, dvals, rnames, dv_names);
+    }
+
+    void cleanup()
+    {
+        flog.close();
+        error_code ec;
+        vector<std::filesystem::path> to_remove;
+        for (auto& de : std::filesystem::directory_iterator(".", ec))
+            if (de.path().filename().string().rfind(name, 0) == 0)
+                to_remove.push_back(de.path());
+        for (auto& pth : to_remove)
+            std::filesystem::remove(pth, ec);
+    }
+};
+
+// finding 1.  Zitzler et al 2001 (spea2): strength S(q) = how many members q dominates, raw
+// fitness R(p) = sum of S(q) over the members q that DOMINATE p.  so a member nothing
+// dominates has R = 0 and, with the density term (always < 1) added, fitness < 1.
+static void test_rev_mou_spea2_raw_fitness()
+{
+    cout << "[rev mou 1: spea2 raw fitness is the summed strength of a member's dominators]" << endl;
+    RevMouFix fx("selftest_rev_mou_f1", 2, false, false);
+    try
+    {
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // a chain: M1 dominates M2 and M3, M2 dominates M3.  S = 2, 1, 0 so R = 0, 2, 3
+        vector<string> rnames{ "M1", "M2", "M3" };
+        Eigen::MatrixXd om(3, 2);
+        om << 0.0, 0.0,
+              1.0, 1.0,
+              2.0, 2.0;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        map<string, double> fit = po.get_spea2_fitness(0, op, dp, nullptr, false);
+        CHK(fit.size() == 3, "a fitness for each of the 3 members, got " + to_string(fit.size()));
+        double f1 = fit["M1"], f2 = fit["M2"], f3 = fit["M3"];
+        string got = "got M1 " + to_string(f1) + ", M2 " + to_string(f2) + ", M3 " + to_string(f3);
+        CHK(f1 < 1.0, "M1 (0,0) is dominated by nothing so its spea2 fitness is raw 0 + density < 1; " + got);
+        CHK((f1 < f2) && (f2 < f3), "fitness gets worse down the chain M1 < M2 < M3 (raw 0, 2, 3); " + got);
+        CHK((floor(f1) == 0.0) && (floor(f2) == 2.0) && (floor(f3) == 3.0),
+            "raw fitness (the whole part) is 0, 2, 3 for M1, M2, M3; " + got + " (MOEA.cpp:1400)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 1 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 2.  Deb et al 2002 (nsga-ii): the crowding distance of a member is summed over
+// EVERY objective.  here f1 is an observation objective and f2 a prior information objective
+static void test_rev_mou_crowding_pi_objective()
+{
+    cout << "[rev mou 2: nsga-ii crowding distance sums over prior information objectives too]" << endl;
+    RevMouFix fx("selftest_rev_mou_f2", 1, false, true);
+    try
+    {
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // (f1, f2): M1 (0,10), M2 (2,8), M3 (1,9), M4 (3,1), M5 (10,0) - one front.
+        // f2 is pi_obj = x1.  both ranges are 10.
+        //   f1 order M1 M3 M2 M4 M5: M3 (2-0)/10, M2 (3-1)/10, M4 (10-2)/10
+        //   f2 order M5 M4 M2 M3 M1: M4 (8-0)/10, M2 (9-1)/10, M3 (10-8)/10
+        // so M2 = 0.2 + 0.8 = 1.0, M3 = 0.2 + 0.2 = 0.4, M4 = 0.8 + 0.8 = 1.6
+        vector<string> rnames{ "M1", "M2", "M3", "M4", "M5" };
+        Eigen::MatrixXd om(5, 1);
+        om << 0.0, 2.0, 1.0, 3.0, 10.0;
+        Eigen::MatrixXd dm(5, 2);
+        dm << 10.0, 0.1,
+              8.0, 0.2,
+              9.0, 0.3,
+              1.0, 0.4,
+              0.0, 0.5;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames, dm);
+        map<string, map<string, double>> ms = po.get_members(op, dp);
+        CHK(abs(ms["M2"]["PI_OBJ"] - 8.0) < 1.0e-10, "setup: the prior info objective of M2 is x1 = 8, got " + to_string(ms["M2"]["PI_OBJ"]));
+        pair<vector<string>, vector<string>> dom = po.get_nsga2_pareto_dominance(0, op, dp, nullptr, false, false);
+        CHK(dom.first.size() == 5, "setup: all 5 members are in the first front, got " + to_string(dom.first.size()));
+        map<string, double> cd = po.get_cuboid_crowding_distance(rnames);
+        string got = "got M2 " + to_string(cd["M2"]) + ", M3 " + to_string(cd["M3"]) + ", M4 " + to_string(cd["M4"]);
+        CHK((cd["M1"] == CROWDING_EXTREME) && (cd["M5"] == CROWDING_EXTREME), "the two ends M1 and M5 get the extreme distance");
+        CHK(abs(cd["M2"] - 1.0) < 1.0e-8, "crowding distance of M2 over both objectives is 1.0; " + got + " (MOEA.cpp:1112)");
+        CHK(abs(cd["M3"] - 0.4) < 1.0e-8, "crowding distance of M3 over both objectives is 0.4; " + got);
+        CHK(abs(cd["M4"] - 1.6) < 1.0e-8, "crowding distance of M4 over both objectives is 1.6; " + got);
+        // and so the order the front is handed back in: least crowded first
+        CHK((dom.first.size() == 5) && (dom.first[2] == "M4") && (dom.first[3] == "M2") && (dom.first[4] == "M3"),
+            "after the two ends the front is ordered M4, M2, M3 (1.6, 1.0, 0.4), got " +
+            (dom.first.size() == 5 ? dom.first[2] + ", " + dom.first[3] + ", " + dom.first[4] : string("a short front")));
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 2 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 3.  the manual (pestpp-mou environmental selection): "infeasible individuals
+// (those that violate constraints) are carried to the next generation only if there are too
+// few feasible individuals".  the spea path keeps every member with fitness < 1 as
+// nondominated and puts it in the archive, so an infeasible member must not come back with
+// fitness < 1 while there is a feasible one
+static void test_rev_mou_spea2_infeasible_fitness()
+{
+    cout << "[rev mou 3: an infeasible member does not get a nondominated spea2 fitness]" << endl;
+    RevMouFix fx("selftest_rev_mou_f3", 2, true, false);
+    try
+    {
+        OutputFileWriter ofw(fx.fm, fx.p);
+        Constraints c(fx.p, &fx.fm, ofw, fx.pfm);
+        c.initialize(fx.dv_names, numeric_limits<double>::max());
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // A (0,1) satisfies con1 <= 0, B (1,0) violates it by 1.  neither dominates the
+        // other on the objectives alone
+        vector<string> rnames{ "A", "B" };
+        Eigen::MatrixXd om(2, 3);
+        om << 0.0, 1.0, -1.0,
+              1.0, 0.0, 1.0;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        map<string, double> fit, fit2;
+        int nfeas = -1;
+        try
+        {
+            fit = po.get_spea2_fitness(0, op, dp, &c, false);
+            nfeas = po.get_num_feasible();
+            // the same member with a bigger violation
+            om(1, 2) = 1000.0;
+            ObservationEnsemble op2 = fx.make_op(rnames, om);
+            fit2 = po.get_spea2_fitness(0, op2, dp, &c, false);
+        }
+        catch (...)
+        {
+            cout.rdbuf(old);
+            throw;
+        }
+        cout.rdbuf(old);
+        CHK(nfeas == 1, "setup: one feasible member (A), got " + to_string(nfeas));
+        string got = "got A " + to_string(fit["A"]) + ", B " + to_string(fit["B"]);
+        CHK(fit["A"] < 1.0, "the feasible member A is nondominated (fitness < 1); " + got);
+        CHK(fit["B"] >= 1.0, "the infeasible member B must not read as nondominated (fitness >= 1) while A is feasible; "
+            + got + " (MOEA.cpp:1408)");
+        // whether it reads as nondominated should not depend on the size of the violation
+        CHK((fit["B"] >= 1.0) == (fit2["B"] >= 1.0),
+            "B is infeasible either way, so it is on the same side of 1.0 for a violation of 1 and of 1000, got "
+            + to_string(fit["B"]) + " and " + to_string(fit2["B"]));
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 3 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 4.  Deb et al 2002: an objective that is the same for the whole front adds nothing
+// to the crowding distance (the usual implementations skip a zero range).  dividing by the
+// zero range gives nan
+static void test_rev_mou_crowding_constant_objective()
+{
+    cout << "[rev mou 4: crowding distance stays finite when one objective is constant]" << endl;
+    RevMouFix fx("selftest_rev_mou_f4", 3, false, false);
+    try
+    {
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // obj3 is 1 for everyone.  obj1 and obj2 both have range 3 and M2 sits between M1
+        // and M3 in each, so its distance is (2-0)/3 + (3-1)/3 = 4/3
+        vector<string> rnames{ "M1", "M2", "M3", "M4" };
+        Eigen::MatrixXd om(4, 3);
+        om << 0.0, 3.0, 1.0,
+              1.0, 2.0, 1.0,
+              2.0, 1.0, 1.0,
+              3.0, 0.0, 1.0;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        po.update(op, dp);
+        map<string, double> cd = po.get_cuboid_crowding_distance(rnames);
+        string got = "got M2 " + to_string(cd["M2"]) + ", M3 " + to_string(cd["M3"]);
+        CHK(std::isfinite(cd["M2"]) && std::isfinite(cd["M3"]), "the inside members M2 and M3 have a finite crowding distance; " + got + " (MOEA.cpp:1128)");
+        CHK(abs(cd["M2"] - 4.0 / 3.0) < 1.0e-8, "crowding distance of M2 is 4/3 = 1.333333; " + got);
+        CHK(abs(cd["M3"] - 4.0 / 3.0) < 1.0e-8, "crowding distance of M3 is 4/3 = 1.333333; " + got);
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 4 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 5.  spea2 has no special case for members with the same objectives: B and C are
+// both dominated by A (which dominates 2 members), so both have raw fitness 2.  the
+// generation path reads the fitness as fit[member] < 1.0, so a member with no entry reads
+// as 0, the best there is
+static void test_rev_mou_spea2_duplicate_fitness()
+{
+    cout << "[rev mou 5: a dominated duplicate does not read as nondominated on the spea path]" << endl;
+    RevMouFix fx("selftest_rev_mou_f5", 2, false, false);
+    try
+    {
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        vector<string> rnames{ "A", "B", "C" };
+        Eigen::MatrixXd om(3, 2);
+        om << 0.0, 0.0,
+              1.0, 1.0,
+              1.0, 1.0;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        map<string, double> fit;
+        try
+        {
+            fit = po.get_spea2_fitness(0, op, dp, nullptr, false);
+        }
+        catch (...)
+        {
+            cout.rdbuf(old);
+            throw;
+        }
+        cout.rdbuf(old);
+        set<string> dups = po.get_duplicates();
+        CHK(dups.size() == 1, "setup: one of B and C is flagged as the duplicate, got " + to_string(dups.size()));
+        string d = dups.size() > 0 ? *dups.begin() : string("B");
+        bool has = fit.find(d) != fit.end();
+        // exactly what evaluate_generation() does with the map (MOEA.cpp:4680)
+        double as_read = fit[d];
+        CHK(has && (as_read >= 1.0),
+            "the duplicate " + d + " (1,1) is dominated by A (0,0), so the fitness the generation path reads for it "
+            "is >= 1 (raw 2), got " + (has ? to_string(as_read) : "no entry, which reads as " + to_string(as_read)) +
+            " - kept as nondominated (MOEA.cpp:4680)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 5 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 6.  Storn and Price 1997 (de/rand/1): the base and the two difference members are
+// distinct members drawn at random, so any of them can be the base.  selection() hands the
+// rows back sorted, so the base is always the lowest row of the draw
+static void test_rev_mou_selection_order()
+{
+    cout << "[rev mou 6: random selection hands back the parents in random order]" << endl;
+    RevMouFix fx("selftest_rev_mou_f6", 2, false, false);
+    try
+    {
+        OutputFileWriter ofw(fx.fm, fx.p);
+        MouProbe mou(fx.p, fx.fm, ofw, &fx.pfm, nullptr);
+        int n = 10;
+        vector<string> rnames;
+        for (int i = 0; i < n; i++)
+            rnames.push_back("M" + to_string(i));
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        int ncall = 2000, n_not_sorted = 0, n_last_is_base = 0, n_first_is_last = 0, n_bad = 0;
+        for (int i = 0; i < ncall; i++)
+        {
+            vector<int> sel = (mou.*mou_private(MouSelection()))(3, dp, MouMateType::RANDOM);
+            if ((sel.size() != 3) || (sel[0] == sel[1]) || (sel[0] == sel[2]) || (sel[1] == sel[2]))
+            {
+                n_bad++;
+                continue;
+            }
+            if (!((sel[0] < sel[1]) && (sel[1] < sel[2])))
+                n_not_sorted++;
+            if (sel[0] == n - 1)
+                n_last_is_base++;
+            if (sel[2] == 0)
+                n_first_is_last++;
+        }
+        CHK(n_bad == 0, "every call gives 3 different rows, got " + to_string(n_bad) + " that did not");
+        // a random ordered triple is ascending 1 time in 6, so about 1667 of 2000 are not
+        CHK(n_not_sorted > 0, "of " + to_string(ncall) + " draws of 3 from 10, about 5 in 6 should not be in ascending row order, got "
+            + to_string(n_not_sorted) + " (MOEA.cpp:6193)");
+        // the last row is in 3 of 10 draws and first of the three in a third of those
+        CHK(n_last_is_base > 0, "the last row (9) should be the first parent (the de base) in about 1 draw in 10, got "
+            + to_string(n_last_is_base) + " of " + to_string(ncall));
+        CHK(n_first_is_last > 0, "the first row (0) should be the third parent in about 1 draw in 10, got "
+            + to_string(n_first_is_last) + " of " + to_string(ncall));
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 6 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 7.  Zitzler et al 2001 (spea2) archive truncation: remove the member whose
+// distance to its nearest neighbour is smallest, ties broken by the second nearest, and so
+// on.  five nondominated members on the line f2 = 10 - f1
+static void test_rev_mou_spea2_truncation()
+{
+    cout << "[rev mou 7: spea2 truncation removes the member with the closest nearest neighbour]" << endl;
+    RevMouFix fx("selftest_rev_mou_f7", 2, false, false);
+    try
+    {
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // f1 = 0, 0.1, 5, 6, 6.5.  nearest neighbour distances (in units of sqrt 2):
+        // M1 0.1, M2 0.1, M3 1.0, M4 0.5, M5 0.5.  M1 and M2 tie, second nearest is 5.0 for
+        // M1 and 4.9 for M2, so M2 goes
+        vector<string> rnames{ "M1", "M2", "M3", "M4", "M5" };
+        vector<double> f1{ 0.0, 0.1, 5.0, 6.0, 6.5 };
+        Eigen::MatrixXd om(5, 2);
+        for (int i = 0; i < 5; i++)
+        {
+            om(i, 0) = f1[i];
+            om(i, 1) = 10.0 - f1[i];
+        }
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        vector<string> keep = rnames;
+        po.get_spea2_archive_names_to_keep(4, keep, op, dp);
+        string removed;
+        for (auto& r : rnames)
+            if (find(keep.begin(), keep.end(), r) == keep.end())
+                removed += r + " ";
+        CHK(keep.size() == 4, "4 members kept, got " + to_string(keep.size()));
+        CHK(removed == "M2 ", "truncating 5 to 4 removes M2 (f1 = 0.1, 0.14 from M1), got removed: " + removed +
+            "(M4 is f1 = 6, 0.71 from M5) (MOEA.cpp:488, 1005, 1040)");
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 7 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// finding 8.  Kennedy and Eberhart 1995 / Coello et al 2004 (mopso): a particle's personal
+// best is the best position it has EVER held - a new position replaces it only when the
+// stored personal best does not dominate the new position, and a particle that has not moved
+// keeps the one it has.  driven through the public generation calls with the children's
+// positions set by hand between generate and run
+static void test_rev_mou_pso_pbest()
+{
+    cout << "[rev mou 8: a pso personal best is compared with the stored best and never gets worse]" << endl;
+    string name = "selftest_rev_mou_f8";
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << "2 2 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "2 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "dv relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl
+          << "x1 none relative 0.5 0.0 1.0 dv 1.0 0.0 1" << endl
+          << "x2 none relative 0.5 0.0 1.0 dv 1.0 0.0 1" << endl
+          << "* observation groups" << endl
+          << "l_obj" << endl
+          << "* observation data" << endl
+          << "obj1 0.0 1.0 l_obj" << endl
+          << "obj2 0.0 1.0 l_obj" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl
+          << "++opt_dec_var_groups(dv)" << endl
+          << "++mou_population_size(4)" << endl
+          << "++mou_generator(pso)" << endl
+          << "++mou_env_selector(nsga)" << endl
+          << "++mou_dv_population_file(" << name << ".dv.csv)" << endl;
+        // both objectives minimised: obj1 = x1, obj2 = x2.  p0 dominates everything
+        ofstream d(name + ".dv.csv");
+        d << "real_name,x1,x2" << endl
+          << "p0,0.1,0.1" << endl
+          << "p1,0.9,0.8" << endl
+          << "p2,0.8,0.9" << endl
+          << "p3,0.95,0.95" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("OBJ1", pars.get_rec("X1"));
+        obs.update_rec("OBJ2", pars.get_rec("X2"));
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup", err, c0, d0;
+    bool ok = false, c0_survived = false;
+    Eigen::VectorXd pb_c0_gen1, pb_c0_gen2, pb_d0_gen2;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        {
+            ifstream fin(name + ".pst");
+            p.process_ctl_file(fin, name + ".pst", frec);
+        }
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::MOU, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        MOEA mou(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        mou.initialize();
+        // put each child at a set position (x1 = x2 = v), by the name of its parent
+        auto place = [&](GenerationContext& ctx, const map<string, double>& parent_to_v)
+        {
+            map<string, string> lin = mou.*mou_private(MouPsoLineage());   // parent -> child
+            for (auto& pv : parent_to_v)
+            {
+                Eigen::VectorXd v = Eigen::VectorXd::Constant(ctx.new_dp.shape().second, pv.second);
+                ctx.new_dp.update_real_ip(lin.at(pv.first), v);
+            }
+            return lin;
+        };
+
+        // generation 1: the child of p0 goes to (0.3,0.3) - worse than p0 (0.1,0.1), better
+        // than the other parents, so it survives and its personal best is p0's position
+        where = "generation 1";
+        mou.advance_generation();
+        GenerationContext ctx1(&p, mou.get_rand_gen_ptr());
+        mou.generate_generation(ctx1);
+        map<string, string> lin1 = place(ctx1, { {"P0", 0.3}, {"P1", 0.97}, {"P2", 0.98}, {"P3", 0.99} });
+        c0 = lin1.at("P0");
+        mou.run_generation(ctx1);
+        mou.evaluate_generation(ctx1);
+        pb_c0_gen1 = (mou.*mou_private(MouPbestDp())).get_real_vector(c0);
+        vector<string> survivors = mou.get_dp_ptr()->get_real_names();
+        c0_survived = find(survivors.begin(), survivors.end(), c0) != survivors.end();
+
+        // generation 2: the child of c0 goes to (0.2,0.2) - better than where c0 is now
+        // (0.3,0.3) but worse than c0's personal best (0.1,0.1)
+        where = "generation 2";
+        mou.advance_generation();
+        GenerationContext ctx2(&p, mou.get_rand_gen_ptr());
+        mou.generate_generation(ctx2);
+        map<string, double> spots;
+        double v = 0.91;
+        for (auto& s : survivors)
+        {
+            spots[s] = (s == c0) ? 0.2 : v;
+            v += 0.01;
+        }
+        map<string, string> lin2 = place(ctx2, spots);
+        d0 = lin2.at(c0);
+        mou.run_generation(ctx2);
+        mou.evaluate_generation(ctx2);
+        pb_c0_gen2 = (mou.*mou_private(MouPbestDp())).get_real_vector(c0);
+        pb_d0_gen2 = (mou.*mou_private(MouPbestDp())).get_real_vector(d0);
+        ok = true;
+        fm.close_file("rec");
+        flog.close();
+    }
+    catch (const exception& e)
+    {
+        err = e.what();
+    }
+    cout.rdbuf(old);
+    auto show = [](const Eigen::VectorXd& v)
+    {
+        if (v.size() < 2) return string("(nothing)");
+        return "(" + to_string(v[0]) + ", " + to_string(v[1]) + ")";
+    };
+    CHK(ok, "pso setup ran through " + where + (err.empty() ? string() : ": " + err));
+    if (ok)
+    {
+        CHK(c0_survived, "setup: the child of p0 at (0.3,0.3) survives generation 1");
+        CHK((pb_c0_gen1.size() == 2) && ((pb_c0_gen1.array() - 0.1).abs().maxCoeff() < 1.0e-8),
+            "setup: after generation 1 its personal best is its parent's position (0.1,0.1), got " + show(pb_c0_gen1));
+        CHK((pb_d0_gen2.size() == 2) && ((pb_d0_gen2.array() - 0.1).abs().maxCoeff() < 1.0e-8),
+            "its child moved to (0.2,0.2), which the stored personal best (0.1,0.1) dominates, so the child's "
+            "personal best stays (0.1,0.1), got " + show(pb_d0_gen2) + " - compared with the parent's current "
+            "position (0.3,0.3) instead (MOEA.cpp:5165)");
+        CHK((pb_c0_gen2.size() == 2) && ((pb_c0_gen2.array() - 0.1).abs().maxCoeff() < 1.0e-8),
+            "the member itself did not move in generation 2, so its personal best is still (0.1,0.1), got "
+            + show(pb_c0_gen2) + " - reset to its own position (MOEA.cpp:5135, 5177)");
+    }
+    error_code ec;
+    vector<std::filesystem::path> to_remove;
+    for (auto& de : std::filesystem::directory_iterator(".", ec))
+        if (de.path().filename().string().rfind(name, 0) == 0)
+            to_remove.push_back(de.path());
+    for (auto& pth : to_remove)
+        std::filesystem::remove(pth, ec);
+}
+
+// finding 9.  the pareto summary csv: the value under each header is the one the header
+// names.  the constrained fitness is the unconstrained one plus a penalty for the constraint
+// violation, so for an infeasible member constrained > unconstrained.  (infeasible members
+// are only written when every member is infeasible, so that is the case used)
+static void test_rev_mou_summary_fitness_columns()
+{
+    cout << "[rev mou 9: pareto summary spea2 fitness columns match their headers]" << endl;
+    RevMouFix fx("selftest_rev_mou_f9", 2, true, false);
+    try
+    {
+        OutputFileWriter ofw(fx.fm, fx.p);
+        Constraints c(fx.p, &fx.fm, ofw, fx.pfm);
+        c.initialize(fx.dv_names, numeric_limits<double>::max());
+        ParetoObjectives po(fx.p, fx.fm, &fx.pfm);
+        fx.point(po);
+        // con1 <= 0 violated by 1 (A) and by 2 (B)
+        vector<string> rnames{ "A", "B" };
+        Eigen::MatrixXd om(2, 3);
+        om << 0.0, 1.0, 1.0,
+              1.0, 0.0, 2.0;
+        ObservationEnsemble op = fx.make_op(rnames, om);
+        ParameterEnsemble dp = fx.make_dp(rnames);
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        map<string, double> fit;
+        try
+        {
+            fit = po.get_spea2_fitness(0, op, dp, &c, true, POP_SUM_TAG);
+        }
+        catch (...)
+        {
+            cout.rdbuf(old);
+            throw;
+        }
+        cout.rdbuf(old);
+        fx.fm.get_ofstream(POP_SUM_TAG).flush();
+        ifstream fin(fx.name + "." + POP_SUM_TAG);
+        string line;
+        vector<string> header, row_b;
+        auto split = [](const string& s)
+        {
+            vector<string> out;
+            string tok;
+            stringstream ss(s);
+            while (getline(ss, tok, ','))
+                out.push_back(tok);
+            return out;
+        };
+        if (getline(fin, line))
+            header = split(line);
+        while (getline(fin, line))
+        {
+            vector<string> t = split(line);
+            if ((t.size() > 1) && (t[1] == "b"))
+                row_b = t;
+        }
+        int i_con = -1, i_unc = -1;
+        for (int i = 0; i < (int)header.size(); i++)
+        {
+            if (header[i] == "spea2_constrained_fitness") i_con = i;
+            if (header[i] == "spea2_unconstrained_fitness") i_unc = i;
+        }
+        CHK((i_con >= 0) && (i_unc >= 0), "setup: the summary has both spea2 fitness columns");
+        CHK(row_b.size() == header.size(), "setup: a row for member b with a value for every header, got "
+            + to_string(row_b.size()) + " values for " + to_string(header.size()) + " headers");
+        if ((i_con >= 0) && (i_unc >= 0) && (row_b.size() == header.size()))
+        {
+            double v_con = stod(row_b[i_con]), v_unc = stod(row_b[i_unc]);
+            CHK(abs(v_con - fit["B"]) < 1.0e-4, "the value under spea2_constrained_fitness for b is its constrained fitness "
+                + to_string(fit["B"]) + ", got " + to_string(v_con) + " (MOEA.cpp:905 vs 949)");
+            CHK(v_con > v_unc, "b is infeasible so the value under spea2_constrained_fitness is bigger than the one under "
+                "spea2_unconstrained_fitness, got constrained " + to_string(v_con) + ", unconstrained " + to_string(v_unc));
+        }
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("rev mou 9 threw: ") + e.what());
+    }
+    fx.cleanup();
+}
+
+// ---- ies / da driver checks from the code review ---------------------------------------
+// each of these fails on the code as it stands and should pass once the problem is fixed
+
+// reaches the ensembles and the mda schedule an ies run holds
+struct RevIesProbe : public IterEnsembleSmoother
+{
+    using IterEnsembleSmoother::IterEnsembleSmoother;
+    ParameterEnsemble& pars() { return pe; }
+    ParameterEnsemble& prior() { return pe_base; }
+    ObservationEnsemble& sim() { return oe; }
+    ObservationEnsemble& noise() { return oe_base; }
+    std::mt19937* gen() { return &rand_gen; }
+    // the inflation factor used at each mda iteration so far
+    const vector<double>& mda_facs() const { return mda_lambdas; }
+    // the ies loop bumps the iteration count before each reinflation
+    void bump_iter() { iter++; }
+};
+
+// start ies on the control file `name`.pst with an in-process model, run initialize(),
+// then hand the run to body.  returns an empty string, or what was thrown and where
+static string rev_ies_run(const string& name, int noptmax, std::function<void(Parameters&, Observations&)> model,
+    std::function<void(RevIesProbe&, Pest&, string&)> body)
+{
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup", err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // kt_write_pst writes noptmax 0, which makes ies run the base and stop in initialize()
+        p.get_control_info_4_mod().noptmax = noptmax;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        RevIesProbe ies(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        ies.initialize();
+        body(ies, p, where);
+    }
+    catch (const exception& e)
+    {
+        err = "threw during " + where + ": " + e.what();
+    }
+    catch (...)
+    {
+        err = "threw during " + where;
+    }
+    cout.rdbuf(old);
+    return err;
+}
+
+// sample standard deviation of a column
+static double rev_sd(const Eigen::VectorXd& v)
+{
+    if (v.size() < 2)
+        return 0.0;
+    return sqrt((v.array() - v.mean()).square().sum() / (double)(v.size() - 1));
+}
+
+// pestpp-da, pure state estimation without iteration: one adjustable par H that is also
+// obs H (a dynamic state by shared name), one mda factor, one scale factor, noptmax 1.
+// the solve takes a shortcut (EnsembleMethodUtils.cpp:9263) - it keeps the updated par
+// ensemble and does not run it, so the obs ensemble still holds the forecast.  end_cycle
+// then copies the simulated states from the obs ensemble into the par ensemble
+// (DaCycleDriver.cpp:533, da_use_simulated_states is true by default) and the update is
+// gone: cycle 1 starts from cycle 0's forecast as if nothing had been assimilated.
+// model: H_out = H_in + 1, prior H ~ N(0,1), obs 5 with weight 10.  the updated H_in is
+// about 4 (so that H_out is 5), so cycle 1 should start near 4 (or 5 if the updated
+// state is run forward), not near the forecast mean of 1
+static void test_rev_da_noniter_state_update_kept()
+{
+    cout << "[pestpp-da non-iterative state estimation carries the updated states to the next cycle]" << endl;
+    string name = "selftest_rev_dastate";
+    {
+        ofstream f(name + "_obs_tbl.csv");
+        f << "obsnme,0,1" << endl << "h,5.0,5.0" << endl;
+    }
+    // par_sigma_range 20 with bounds -10 to 10 gives a prior standard deviation of 1
+    kt_write_pst(name, { "h none relative 0.0 -10.0 10.0 pg 1.0 0.0 1" }, {},
+        { "h 5.0 10.0 og" }, { "og" }, {},
+        { "++ies_num_reals(50)", "++par_sigma_range(20)", "++da_observation_cycle_table(" + name + "_obs_tbl.csv)",
+          "++da_use_mda(true)", "++lambda_scale_fac(1.0)", "++ies_no_noise(false)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("H", pars.get_rec("H") + 1.0);
+    };
+    Eigen::VectorXd prior_v, an_v, fc_v, start_v;
+    vector<int> cycles;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = 1;
+        p.assign_da_cycles(frec);
+        p.check_inputs(frec);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::DA, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        DaCycleDriver drv(p, fm, &pfm, &rm);
+        where = "initialize";
+        drv.initialize();
+        where = "begin_cycle (first)";
+        if (drv.begin_cycle())
+        {
+            cycles.push_back(drv.get_current_cycle());
+            vector<string> h{ "H" };
+            ParameterEnsemble pr = drv.get_da()->get_pe();
+            vector<string> rn = pr.get_real_names();
+            prior_v = pr.get_eigen(rn, h).col(0);
+            where = "drive_cycle (first)";
+            drv.drive_cycle();
+            ParameterEnsemble an = drv.get_da()->get_pe();
+            ObservationEnsemble fc = drv.get_da()->get_oe();
+            rn = an.get_real_names();
+            an_v = an.get_eigen(rn, h).col(0);
+            // the obs ensemble rows are in the same order as the par ensemble rows
+            fc_v = fc.get_eigen(vector<string>(), h).col(0);
+            where = "end_cycle (first)";
+            drv.end_cycle();
+            where = "begin_cycle (second)";
+            if (drv.begin_cycle())
+            {
+                cycles.push_back(drv.get_current_cycle());
+                ParameterEnsemble st = drv.get_da()->get_pe();
+                start_v = st.get_eigen(rn, h).col(0);
+            }
+        }
+        drv.finalize();
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "da non-iterative state estimation: threw during " + where + ": " + e.what());
+        kt_cleanup_prefix(name);
+        return;
+    }
+    cout.rdbuf(old);
+    kt_cleanup_prefix(name);
+
+    CHK(cycles.size() == 2, "two cycles set up (" + to_string(cycles.size()) + ")");
+    if ((cycles.size() != 2) || (start_v.size() == 0) || (start_v.size() != fc_v.size()))
+        return;
+    CHK(cap.str().find("non-iterative state-estimation detected") != string::npos,
+        "the solve took the non-iterative state estimation shortcut");
+    stringstream ss;
+    ss << "cycle 0 updates H from a prior mean of " << prior_v.mean() << " to about 4 (H + 1 = 5), got " << an_v.mean();
+    CHK((an_v.mean() > 3.5) && (an_v.mean() < 4.5), ss.str());
+    ss.str("");
+    ss << "cycle " << cycles[1] << " should start from cycle " << cycles[0] << "'s updated states: H mean about "
+       << an_v.mean() << " (the updated initial state) or about " << an_v.mean() + 1.0 << " (the updated state run forward), got "
+       << start_v.mean() << "; that is cycle " << cycles[0] << "'s forecast, which was simulated before the update (forecast mean "
+       << fc_v.mean() << ", largest difference between the cycle " << cycles[1] << " start and the forecast "
+       << (start_v - fc_v).cwiseAbs().maxCoeff() << ") (EnsembleMethodUtils.cpp:9263, DaCycleDriver.cpp:533)";
+    CHK(start_v.mean() > 3.0, ss.str());
+}
+
+// es-mda (Emerick and Reynolds 2013): the inverses of the inflation factors that are
+// applied have to sum to 1, or the updates do not add up to one kalman update.  ies can
+// reject an mda iteration (best mean phi not below last mean phi times ies_accept_phi_fac,
+// EnsembleMethodUtils.cpp:9779); with mda nothing is salvaged from it (:9829), so the par
+// ensemble does not move, but get_mda_factors (:8912) counts that iteration's 1/alpha as
+// spent when it rescales the factors that are left.  four iterations, the second one
+// rejected by dropping ies_accept_phi_fac for that iteration only
+static void test_rev_ies_mda_rejected_alpha()
+{
+    cout << "[ies mda: 1/alpha of the iterations that moved the par ensemble sums to 1]" << endl;
+    string name = "selftest_rev_mdarej";
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 10.0 og", "o2 0.7 10.0 og", "o3 1.0 10.0 og" }, { "og" }, {},
+        { "++ies_num_reals(20)", "++ies_use_mda(true)", "++lambda_scale_fac(1.0)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+    };
+    const int niter = 4;
+    vector<double> alphas;
+    vector<bool> moved;
+    string err = rev_ies_run(name, niter, model, [&](RevIesProbe& ies, Pest& p, string& where)
+    {
+        for (int i = 0; i < niter; i++)
+        {
+            where = "mda iteration " + to_string(i + 1);
+            // nothing can get phi down by ten orders of magnitude, so iteration 2 is rejected
+            p.get_pestpp_options_ptr()->set_ies_accept_phi_fac(i == 1 ? 1.0e-10 : 1.05);
+            Eigen::MatrixXd before = *ies.pars().get_eigen_ptr();
+            vector<string> names_before = ies.pars().get_real_names();
+            ies.begin_iteration();
+            ies.solve_mda(false);
+            alphas.push_back(ies.mda_facs().at(i));
+            Eigen::MatrixXd after = *ies.pars().get_eigen_ptr();
+            bool same = (names_before == ies.pars().get_real_names()) && (before.rows() == after.rows()) &&
+                (before.cols() == after.cols()) && ((before - after).cwiseAbs().maxCoeff() == 0.0);
+            moved.push_back(!same);
+            ies.end_iteration();
+        }
+    });
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "mda rejected iteration: " + err);
+        return;
+    }
+    CHK((int)alphas.size() == niter, "four mda iterations run (" + to_string(alphas.size()) + ")");
+    if ((int)alphas.size() != niter)
+        return;
+    double spent = 0.0, applied = 0.0;
+    stringstream ss;
+    for (int i = 0; i < niter; i++)
+    {
+        spent += 1.0 / alphas[i];
+        if (moved[i])
+            applied += 1.0 / alphas[i];
+        ss << (i > 0 ? ", " : "") << alphas[i] << (moved[i] ? " (applied)" : " (rejected)");
+    }
+    CHK(moved[0] && !moved[1] && moved[2] && moved[3],
+        "iteration 2 is rejected and leaves the par ensemble alone, the other three move it: " + ss.str());
+    stringstream s2;
+    s2 << "1/alpha over the mda iterations that moved the par ensemble should sum to 1, got " << applied
+       << " (over all four iterations " << spent << "); inflation factors: " << ss.str()
+       << " (EnsembleMethodUtils.cpp:8912, 9829)";
+    CHK(abs(applied - 1.0) < 1.0e-6, s2.str());
+}
+
+// pestpp-da with a da_weight_cycle_table and no da_observation_cycle_table: the manual's
+// hypothesis testing example (section 12.2.7) is exactly this, a weight cycle table on obs
+// whose values stay as they are in the control file.  the weights are only applied inside
+// the block that handles a cycle found in the obs cycle table (DaCycleDriver.cpp:221), so
+// without that table they are never used.  this is test_da_weight_table_noise without the
+// obs cycle table line
+static string rev_da_cycle_tables(const string& name, const vector<string>& opts, vector<Eigen::MatrixXd>& z,
+    vector<int>& cycles, vector<map<string, double>>& cyc_obs, vector<map<string, double>>& cyc_wt)
+{
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" }, {},
+        { "h1 1.0 1.0 og", "h2 2.0 1.0 og" }, { "og" }, {}, opts);
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1");
+        obs.update_rec("H1", p1);
+        obs.update_rec("H2", 2.0 * p1);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup", err;
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        // kt_write_pst writes noptmax 0, which makes da run only the base realization
+        p.get_control_info_4_mod().noptmax = 1;
+        p.assign_da_cycles(frec);
+        p.check_inputs(frec);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::DA, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        DaCycleDriver drv(p, fm, &pfm, &rm);
+        where = "initialize";
+        drv.initialize();
+        where = "begin_cycle";
+        while (drv.begin_cycle())
+        {
+            Pest* c = drv.get_child_scenario();
+            ObservationEnsemble n = drv.get_da()->get_noise_oe();
+            vector<string> onames = n.get_var_names();
+            Eigen::MatrixXd m = *n.get_eigen_ptr();
+            map<string, double> ov, wv;
+            for (int j = 0; j < (int)onames.size(); j++)
+            {
+                double o = c->get_ctl_observations().get_rec(onames[j]);
+                double w = c->get_observation_info_ptr()->get_weight(onames[j]);
+                ov[onames[j]] = o;
+                wv[onames[j]] = w;
+                m.col(j) = (m.col(j).array() - o) * w;
+            }
+            z.push_back(m);
+            cycles.push_back(drv.get_current_cycle());
+            cyc_obs.push_back(ov);
+            cyc_wt.push_back(wv);
+            where = "end_cycle";
+            drv.end_cycle();
+            where = "begin_cycle";
+        }
+        drv.finalize();
+    }
+    catch (const exception& e)
+    {
+        err = "threw during " + where + ": " + e.what();
+    }
+    cout.rdbuf(old);
+    return err;
+}
+
+static void test_rev_da_weight_table_alone()
+{
+    cout << "[pestpp-da uses a weight cycle table given without an obs cycle table]" << endl;
+    string name = "selftest_rev_dawt";
+    {
+        ofstream f(name + "_wt_tbl.csv");
+        f << "obsnme,0,1" << endl << "h1,1.0,4.0" << endl << "h2,2.0,0.5" << endl;
+    }
+    vector<Eigen::MatrixXd> z;
+    vector<int> cycles;
+    vector<map<string, double>> cyc_obs, cyc_wt;
+    string err = rev_da_cycle_tables(name, { "++ies_num_reals(10)", "++da_weight_cycle_table(" + name + "_wt_tbl.csv)",
+        "++ies_no_noise(false)" }, z, cycles, cyc_obs, cyc_wt);
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "da weight table alone: " + err);
+        return;
+    }
+    CHK(cycles.size() == 2, "the weight cycle table's two cycles are run (" + to_string(cycles.size()) + ")");
+    if (cycles.size() != 2)
+        return;
+    stringstream ss;
+    ss << "weight of h1 in cycle " << cycles[1] << " should be the weight cycle table's 4, got " << cyc_wt[1]["H1"]
+       << " (the control file's weight) (DaCycleDriver.cpp:221)";
+    CHK(cyc_wt[1]["H1"] == 4.0, ss.str());
+    ss.str("");
+    ss << "weight of h2 should be the weight cycle table's 2 in cycle " << cycles[0] << " and 0.5 in cycle " << cycles[1]
+       << ", got " << cyc_wt[0]["H2"] << " and " << cyc_wt[1]["H2"] << " (DaCycleDriver.cpp:221)";
+    CHK((cyc_wt[0]["H2"] == 2.0) && (cyc_wt[1]["H2"] == 0.5), ss.str());
+}
+
+// pestpp-da with a da_observation_cycle_table and no weight cycle table: the noise for a
+// cycle is the one global draw shifted by (cycle obs value - control file obs value)
+// (DaCycleDriver.cpp:353), so realization i gets the same measurement error on h1 in
+// every cycle.  the h1 measurements in different cycles are different measurements, and
+// in the standard enkf their errors are drawn independently for each assimilation time.
+// this is test_da_weight_table_noise without the weight cycle table line
+static void test_rev_da_obs_table_noise()
+{
+    cout << "[pestpp-da with an obs cycle table draws independent noise for each cycle]" << endl;
+    string name = "selftest_rev_danoise";
+    {
+        ofstream f(name + "_obs_tbl.csv");
+        f << "obsnme,0,1" << endl << "h1,1.0,5.0" << endl << "h2,2.0,7.0" << endl;
+    }
+    vector<Eigen::MatrixXd> z;
+    vector<int> cycles;
+    vector<map<string, double>> cyc_obs, cyc_wt;
+    string err = rev_da_cycle_tables(name, { "++ies_num_reals(10)", "++da_observation_cycle_table(" + name + "_obs_tbl.csv)",
+        "++ies_no_noise(false)" }, z, cycles, cyc_obs, cyc_wt);
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "da obs table noise: " + err);
+        return;
+    }
+    CHK(z.size() == 2, "two cycles run (" + to_string(z.size()) + ")");
+    if (z.size() != 2)
+        return;
+    CHK(z[0].rows() == 10 && z[0].cols() == 2 && z[1].rows() == 10 && z[1].cols() == 2,
+        "each cycle has 10 noise realizations of h1 and h2 (" + to_string(z[0].rows()) + "x" + to_string(z[0].cols()) + ", " + to_string(z[1].rows()) + "x" + to_string(z[1].cols()) + ")");
+    if (!(z[0].rows() == 10 && z[0].cols() == 2 && z[1].rows() == 10 && z[1].cols() == 2))
+        return;
+    CHK(cyc_obs[0]["H1"] == 1.0 && cyc_obs[1]["H1"] == 5.0, "the obs cycle table sets h1's value per cycle");
+    double sd0 = sqrt((z[0].array() - z[0].mean()).square().sum() / (z[0].size() - 1));
+    CHK(sd0 > 0.3, "cycle 0 noise z-scores have spread (sd " + to_string(sd0) + ")");
+    double d = (z[0] - z[1]).cwiseAbs().maxCoeff();
+    stringstream ss;
+    ss << "the measurement noise on cycle " << cycles[1] << "'s obs values should be independent of cycle " << cycles[0]
+       << "'s, but (noise - obs) * weight is the same for every realization and obs: max difference "
+       << d << ", realization 0 h1 z-score " << z[0](0, 0) << " in cycle " << cycles[0] << " and "
+       << z[1](0, 0) << " in cycle " << cycles[1] << " (DaCycleDriver.cpp:353)";
+    CHK(d > 1.0e-6, ss.str());
+    // the redraw is seeded from the random seed and the cycle number only: the same run again
+    // gives the same noise in every cycle, and another seed gives other noise
+    auto again = [&](const string& tag, const vector<string>& extra, vector<Eigen::MatrixXd>& z2) -> string
+    {
+        string name2 = name + tag;
+        {
+            ofstream f(name2 + "_obs_tbl.csv");
+            f << "obsnme,0,1" << endl << "h1,1.0,5.0" << endl << "h2,2.0,7.0" << endl;
+        }
+        vector<string> opts{ "++ies_num_reals(10)", "++da_observation_cycle_table(" + name2 + "_obs_tbl.csv)",
+            "++ies_no_noise(false)" };
+        opts.insert(opts.end(), extra.begin(), extra.end());
+        vector<int> cycles2;
+        vector<map<string, double>> cyc_obs2, cyc_wt2;
+        string err2 = rev_da_cycle_tables(name2, opts, z2, cycles2, cyc_obs2, cyc_wt2);
+        kt_cleanup_prefix(name2);
+        return err2;
+    };
+    vector<Eigen::MatrixXd> z_same, z_seed;
+    string err_same = again("_b", {}, z_same), err_seed = again("_c", { "++rand_seed(987654)" }, z_seed);
+    CHK(err_same.empty() && err_seed.empty(), "the repeat runs finish: " + err_same + " " + err_seed);
+    if (err_same.empty() && err_seed.empty() && (z_same.size() == 2) && (z_seed.size() == 2))
+    {
+        CHK(((z[0] - z_same[0]).cwiseAbs().maxCoeff() == 0.0) && ((z[1] - z_same[1]).cwiseAbs().maxCoeff() == 0.0),
+            "the same run again has exactly the same noise in both cycles");
+        CHK(((z[0] - z_seed[0]).cwiseAbs().maxCoeff() > 1.0e-6) && ((z[1] - z_seed[1]).cwiseAbs().maxCoeff() > 1.0e-6),
+            "another rand_seed gives other noise in both cycles");
+    }
+}
+
+// L2PhiHandler::get_meas_phi_weight_ensemble returns map[weight realization][residual
+// realization] = phi of that realization's residuals with that realization's weights.  the
+// residuals are lined up with the noise by realization name (get_obs_resid), but row i of
+// the weight ensemble is used for the i'th realization of the obs ensemble whatever its
+// name (EnsembleMethodUtils.cpp:4755).  with the obs ensemble rows in another order than
+// the weight ensemble rows, every entry is filed under the wrong realization's weights
+static void test_rev_ies_weight_phi_by_name()
+{
+    cout << "[ies phi with a weight ensemble pairs weights and realizations by name]" << endl;
+    string name = "selftest_rev_wtphi";
+    kt_write_pst(name, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 1.0 og", "o2 0.7 2.0 og", "o3 1.0 3.0 og" }, { "og" }, {},
+        { "++ies_num_reals(6)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 * p2);
+    };
+    vector<string> names;
+    Eigen::MatrixXd want, got_same, got_rev, w_m;
+    string err = rev_ies_run(name, 1, model, [&](RevIesProbe& ies, Pest& p, string& where)
+    {
+        where = "building the weight ensemble";
+        ObservationEnsemble oe = ies.sim();
+        names = oe.get_real_names();
+        vector<string> onames = ies.noise().get_var_names();
+        int n = (int)names.size(), no = (int)onames.size();
+        // a different weight for every realization and obs
+        w_m.resize(n, no);
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < no; j++)
+                w_m(i, j) = 1.0 + i + 0.1 * j;
+        ObservationEnsemble w(&p, ies.gen(), w_m, names, onames);
+        // what it should be, everything looked up by name
+        Eigen::MatrixXd resid = oe.get_eigen(names, onames) - ies.noise().get_eigen(names, onames);
+        want.resize(n, n);
+        for (int a = 0; a < n; a++)
+            for (int b = 0; b < n; b++)
+                want(a, b) = (resid.row(b).array() * w_m.row(a).array()).square().sum();
+        auto fill = [&](map<string, map<string, double>>& m, Eigen::MatrixXd& out)
+        {
+            out.resize(n, n);
+            for (int a = 0; a < n; a++)
+                for (int b = 0; b < n; b++)
+                    out(a, b) = m.at(names[a]).at(names[b]);
+        };
+        where = "phi with the obs ensemble rows in the weight ensemble's order";
+        map<string, map<string, double>> m1 = ies.get_phi_handler().get_meas_phi_weight_ensemble(oe, w);
+        fill(m1, got_same);
+        where = "phi with the obs ensemble rows reversed";
+        vector<string> rev(names.rbegin(), names.rend());
+        ObservationEnsemble oe_rev = oe;
+        oe_rev.reorder(rev, vector<string>());
+        map<string, map<string, double>> m2 = ies.get_phi_handler().get_meas_phi_weight_ensemble(oe_rev, w);
+        fill(m2, got_rev);
+    });
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "weight ensemble phi: " + err);
+        return;
+    }
+    int n = (int)names.size();
+    CHK(n == 6, "six realizations (" + to_string(n) + ")");
+    if (n < 3)
+        return;
+    double scale = max(1.0e-300, want.cwiseAbs().maxCoeff());
+    stringstream ss;
+    ss << "with the obs ensemble rows in the weight ensemble's order the phi map is the by-name one (largest difference "
+       << (got_same - want).cwiseAbs().maxCoeff() << ")";
+    CHK((got_same - want).cwiseAbs().maxCoeff() < 1.0e-10 * scale, ss.str());
+    // what position pairing gives for [names[2]][names[0]] with the rows reversed: names[2]
+    // is row n-3 of the reversed obs ensemble, so it gets weight ensemble row n-3
+    double by_pos = want(n - 3, 0);
+    ss.str("");
+    ss << "with the obs ensemble rows reversed, phi of realization '" << names[0] << "' with the weights of realization '"
+       << names[2] << "' should still be " << want(2, 0) << ", got " << got_rev(2, 0) << " (with the weights of '"
+       << names[n - 3] << "', the weight ensemble row in the same position, it is " << by_pos << "); largest difference over the map "
+       << (got_rev - want).cwiseAbs().maxCoeff() << " (EnsembleMethodUtils.cpp:4755)";
+    CHK((got_rev - want).cwiseAbs().maxCoeff() < 1.0e-10 * scale, ss.str());
+}
+
+// reinflation with a negative ies_reinflate_num_reals makes the new realizations from the
+// current ensemble's anomalies.  the manual (section 9.1.15): a negative
+// ies_reinflate_factor "from less than zero to -1.0 (inclusive)" adds a scaled prior
+// realization (scale = |factor|) to each new realization.  the code adds it when
+// |factor| < 1 (EnsembleMethodUtils.cpp:10138), so -1.0 adds nothing and +0.5 adds half
+// a prior realization.  p2 is the same in every current realization, so any spread in p2
+// after the reinflation is the prior realizations that were added
+static void test_rev_ies_reinflate_factor_sign()
+{
+    cout << "[ies reinflation from the current ensemble adds prior anomalies for a negative factor only]" << endl;
+    string name = "selftest_rev_reinfsign";
+    kt_write_pst(name, { "p1 none relative 0.5 -5.0 5.0 pg 1.0 0.0 1",
+                         "p2 none relative 0.5 -5.0 5.0 pg 1.0 0.0 1" }, {},
+        { "o1 0.3 1.0 og", "o2 0.7 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(20)", "++ies_enforce_bounds(false)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p1 + p2);
+    };
+    double sd_prior = 0.0, sd_m1 = -1.0, sd_m05 = -1.0, sd_p05 = -1.0;
+    int nreal = 0;
+    string err = rev_ies_run(name, 1, model, [&](RevIesProbe& ies, Pest& p, string& where)
+    {
+        vector<string> p2{ "P2" };
+        nreal = ies.prior().shape().first;
+        sd_prior = rev_sd(ies.prior().get_eigen(vector<string>(), p2).col(0));
+        auto run = [&](double factor) -> double
+        {
+            // p2 the same in every current realization
+            vector<string> vn = ies.pars().get_var_names();
+            int j = (int)(find(vn.begin(), vn.end(), "P2") - vn.begin());
+            ies.pars().get_eigen_ptr_4_mod()->col(j).setConstant(0.5);
+            ies.bump_iter();
+            ies.reinflate_par_ensemble(factor, -nreal, 0, 0.0);
+            return rev_sd(ies.pars().get_eigen(vector<string>(), p2).col(0));
+        };
+        where = "reinflation with factor -0.5";
+        sd_m05 = run(-0.5);
+        where = "reinflation with factor -1.0";
+        sd_m1 = run(-1.0);
+        where = "reinflation with factor 0.5";
+        sd_p05 = run(0.5);
+    });
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "reinflation factor sign: " + err);
+        return;
+    }
+    stringstream ss;
+    ss << "the prior has spread in p2 (sd " << sd_prior << " over " << nreal << " realizations)";
+    CHK(sd_prior > 0.1, ss.str());
+    ss.str("");
+    ss << "factor -0.5 adds half a prior realization to each new realization: sd of p2 " << sd_m05
+       << ", half the prior's is " << 0.5 * sd_prior;
+    CHK((sd_m05 > 0.2 * sd_prior) && (sd_m05 < 0.8 * sd_prior), ss.str());
+    ss.str("");
+    ss << "factor -1.0 should add a whole prior realization to each new realization (sd of p2 about " << sd_prior
+       << "), got an sd of " << sd_m1 << ": nothing was added (EnsembleMethodUtils.cpp:10138)";
+    CHK(sd_m1 > 0.5 * sd_prior, ss.str());
+    ss.str("");
+    ss << "factor +0.5 is not negative, so no prior realization should be added (sd of p2 0), got an sd of " << sd_p05
+       << ", half the prior's is " << 0.5 * sd_prior << " (EnsembleMethodUtils.cpp:10138)";
+    CHK(sd_p05 < 1.0e-8, ss.str());
+}
+
+// reinflation with a negative ies_reinflate_num_reals is meant to keep the current
+// ensemble's variances and correlations (manual section 9.1.15).  the new realizations are
+// A' z with z standard normal and A the current anomalies scaled by 1/sqrt(N)
+// (EnsembleMethodUtils.cpp:10123), so their variance is A'A/N; the current ensemble's
+// variance is A'A/(N-1).  with N = 10 the new realizations have 0.9 of the variance.
+// 10 current realizations of 12 pars, 3000 new ones: the summed variance of the new
+// realizations is within about 1% of what it is drawn from, so 0.9 and 1.0 are far apart
+static void test_rev_ies_reinflate_variance()
+{
+    cout << "[ies reinflation from the current ensemble keeps the current ensemble's variance]" << endl;
+    string name = "selftest_rev_reinfvar";
+    const int npar = 12, ncur = 10, nnew = 3000;
+    vector<string> par_lines;
+    for (int i = 1; i <= npar; i++)
+        par_lines.push_back("p" + to_string(i) + " none relative 0.5 -5.0 5.0 pg 1.0 0.0 1");
+    kt_write_pst(name, par_lines, {},
+        { "o1 0.3 1.0 og", "o2 0.7 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(" + to_string(nnew) + ")", "++ies_reinflate_num_reals(" + to_string(ncur) + ")",
+          "++ies_enforce_bounds(false)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double s = 0.0;
+        for (auto& p : pars)
+            s += p.second;
+        obs.update_rec("O1", pars.get_rec("P1"));
+        obs.update_rec("O2", s);
+    };
+    auto sum_var = [](const Eigen::MatrixXd& m) -> double
+    {
+        double v = 0.0;
+        for (int j = 0; j < m.cols(); j++)
+            v += (m.col(j).array() - m.col(j).mean()).square().sum() / (double)(m.rows() - 1);
+        return v;
+    };
+    Eigen::MatrixXd cur, nw;
+    string err = rev_ies_run(name, 1, model, [&](RevIesProbe& ies, Pest& p, string& where)
+    {
+        cur = *ies.pars().get_eigen_ptr();
+        where = "reinflation";
+        ies.bump_iter();
+        ies.reinflate_par_ensemble(1.0, -nnew, 0, 0.0);
+        nw = *ies.pars().get_eigen_ptr();
+    });
+    kt_cleanup_prefix(name);
+    if (!err.empty())
+    {
+        CHK(false, "reinflation variance: " + err);
+        return;
+    }
+    CHK((cur.rows() == ncur) && (cur.cols() == npar), "10 current realizations of 12 pars (" + to_string(cur.rows()) + "x" + to_string(cur.cols()) + ")");
+    CHK((nw.rows() == nnew) && (nw.cols() == npar), "3000 new realizations of 12 pars (" + to_string(nw.rows()) + "x" + to_string(nw.cols()) + ")");
+    if ((cur.rows() != ncur) || (nw.rows() != nnew) || (cur.cols() != nw.cols()))
+        return;
+    double v_cur = sum_var(cur), v_new = sum_var(nw);
+    double ratio = v_new / v_cur;
+    stringstream ss;
+    ss << "the new realizations should have the current ensemble's variance: summed over the pars " << v_cur
+       << " for the " << ncur << " current realizations, " << v_new << " for the " << nnew << " new ones, ratio " << ratio
+       << " (should be 1 give or take 0.01; (N-1)/N is " << (double)(ncur - 1) / (double)ncur << ") (EnsembleMethodUtils.cpp:10123)";
+    CHK(abs(ratio - 1.0) < 0.05, ss.str());
+}
+
+// ---- review checks: ensemble solver maths (enif graph precision, multimodal solve, mda) ----
+
+// one graph case for test_rev_solve_enif_graph_precision: writes the graph, hands
+// estimate_precision anomalies whose A A^T is exactly the true covariance, and compares the
+// precision that comes back with the true one
+static void rev_solve_graph_case(const string& label, const vector<pair<int, int>>& edges, const Eigen::MatrixXd& Ptrue)
+{
+    int n = (int)Ptrue.rows();
+    string gf = "selftest_rev_solve_graph.mat";
+    string rf = "selftest_rev_solve_graph.rec";
+    try
+    {
+        vector<string> names;
+        for (int i = 0; i < n; i++) names.push_back("G" + to_string(i + 1));
+        Eigen::MatrixXd adj = Eigen::MatrixXd::Zero(n, n);
+        for (auto& e : edges) { adj(e.first, e.second) = 1.0; adj(e.second, e.first) = 1.0; }
+        {
+            ofstream f(gf);
+            f << " " << n << " " << n << " 1\n";
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++) f << " " << adj(i, j);
+                f << "\n";
+            }
+            f << "* row and column names\n";
+            for (auto& nm : names) f << nm << "\n";
+        }
+        ofstream frec(rf);
+        EnifGraph g;
+        g.from_file(gf, names, frec);
+        Eigen::MatrixXd Sigma = Ptrue.inverse();
+        Eigen::LLT<Eigen::MatrixXd> llt(Sigma);
+        Eigen::MatrixXd Lc = llt.matrixL();
+        // estimate_precision takes anomalies that already carry the 1/sqrt(N-1), so A A^T is the
+        // covariance.  the zero columns leave A A^T alone; they are there because the ridge floor is
+        // (k/(N-1))^2 and the neighbourhood cap is (N-1)/2, both of which need a large N to get out of the way
+        int N = 20000;
+        Eigen::MatrixXd A = Eigen::MatrixXd::Zero(n, N);
+        A.leftCols(n) = Lc;
+        g.estimate_precision(A, 1.0e-12, frec);
+        Eigen::MatrixXd P = Eigen::MatrixXd(g.precision());
+        Eigen::MatrixXd C = g.apply_cov(Eigen::MatrixXd::Identity(n, n));
+        frec.close();
+        double offg = 0.0;
+        int ioff = 0, joff = 0;
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                if ((i != j) && (adj(i, j) == 0.0) && (abs(P(i, j)) > offg)) { offg = abs(P(i, j)); ioff = i; joff = j; }
+        double relp = (P - Ptrue).cwiseAbs().maxCoeff() / Ptrue.cwiseAbs().maxCoeff();
+        double relc = (C - Sigma).cwiseAbs().maxCoeff() / Sigma.cwiseAbs().maxCoeff();
+        stringstream ss;
+        ss << label << ": with the exact covariance the estimated precision should be zero off the graph, largest off-graph entry is "
+           << offg << " at (" << names[ioff] << "," << names[joff] << "), expected < 1e-3 (EnifGraph.cpp:116-125)";
+        CHK(offg < 1.0e-3, ss.str());
+        ss.str("");
+        ss << label << ": with the exact covariance the estimated precision should be the true precision, max abs difference / max abs true is "
+           << relp << ", expected < 1e-3; diagonal got [" << P.diagonal().head(min(n, 4)).transpose() << "] true ["
+           << Ptrue.diagonal().head(min(n, 4)).transpose() << "]";
+        CHK(relp < 1.0e-3, ss.str());
+        ss.str("");
+        ss << label << ": apply_cov(I) should give back the covariance the anomalies were built from, max abs difference / max abs true is "
+           << relc << ", expected < 1e-3";
+        CHK(relc < 1.0e-3, ss.str());
+    }
+    catch (const exception& e)
+    {
+        CHK(false, label + ": threw: " + e.what());
+    }
+    remove(gf.c_str()); remove(rf.c_str());
+}
+
+// the enif graph precision regresses each node on the nodes its ROW of the cholesky factor
+// pattern touches (earlier nodes in the elimination order).  in a standard factor
+// P A P^T = L L^T, column c holds node c regressed on the LATER nodes, so the row pattern
+// is the wrong set: on a star with the centre eliminated last the centre is regressed on the
+// leaves and the leaves on nothing, which says the leaves are independent of each other
+// (they are only independent given the centre).  given the exact covariance the estimate
+// should be the exact precision for any graph and any ordering
+static void test_rev_solve_enif_graph_precision()
+{
+    cout << "[enif graph precision is exact when given the exact covariance]" << endl;
+    {
+        // 4-node star, centre first in the file
+        Eigen::MatrixXd P(4, 4);
+        P << 3.0, -0.9, -0.9, -0.9,
+            -0.9, 1.0, 0.0, 0.0,
+            -0.9, 0.0, 1.0, 0.0,
+            -0.9, 0.0, 0.0, 1.0;
+        rev_solve_graph_case("4-node star", { {0, 1}, {0, 2}, {0, 3} }, P);
+    }
+    // 3-node chains, the middle node in each file position
+    for (int mid = 0; mid < 3; mid++)
+    {
+        int a = (mid + 1) % 3, b = (mid + 2) % 3;
+        Eigen::MatrixXd P = Eigen::MatrixXd::Zero(3, 3);
+        P(mid, mid) = 2.5; P(a, a) = 1.5; P(b, b) = 1.5;
+        P(mid, a) = -1.0; P(a, mid) = -1.0; P(mid, b) = -1.0; P(b, mid) = -1.0;
+        rev_solve_graph_case("3-node chain, middle node in file position " + to_string(mid), { {mid, a}, {mid, b} }, P);
+    }
+    {
+        // 8 x 8 rook grid
+        int nx = 8, n = nx * nx;
+        vector<pair<int, int>> edges;
+        for (int i = 0; i < nx; i++)
+            for (int j = 0; j < nx; j++)
+            {
+                if (j + 1 < nx) edges.push_back(make_pair(i * nx + j, i * nx + j + 1));
+                if (i + 1 < nx) edges.push_back(make_pair(i * nx + j, (i + 1) * nx + j));
+            }
+        Eigen::MatrixXd P = Eigen::MatrixXd::Zero(n, n);
+        for (auto& e : edges)
+        {
+            P(e.first, e.second) = -1.0; P(e.second, e.first) = -1.0;
+            P(e.first, e.first) += 1.0; P(e.second, e.second) += 1.0;
+        }
+        P.diagonal().array() += 0.5;
+        rev_solve_graph_case("8x8 rook grid", edges, P);
+    }
+}
+
+// multimodal realization weights: the callers scale each realization's anomaly column by
+// sqrt(w) and pass sum(w) so the 1/sqrt(n - 1) in the glm form becomes 1/sqrt(sum(w) - 1).
+// the branch in ensemble_solution is (mm_weight_sum > 0) & (mm_weight_sum < 1); the centre
+// realization always has weight 1, so the sum is never under 1 and the num_reals branch
+// always runs (EnsembleMethodUtils.cpp:2333)
+static void test_rev_solve_mm_weight_sum_scale()
+{
+    cout << "[multimodal weighted solve uses 1/sqrt(sum(w) - 1)]" << endl;
+    int npar = 3, nobs = 4, nreal = 6;
+    std::mt19937 gen(7);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    Eigen::MatrixXd pd(npar, nreal), od(nobs, nreal), ores(nobs, nreal);
+    for (int j = 0; j < nreal; j++)
+    {
+        for (int i = 0; i < npar; i++) pd(i, j) = nd(gen);
+        for (int i = 0; i < nobs; i++) { od(i, j) = nd(gen); ores(i, j) = nd(gen); }
+    }
+    // deviations from the realization being upgraded: its own column is zero, its weight is 1
+    pd.col(0).setZero(); od.col(0).setZero();
+    Eigen::VectorXd w(nreal);
+    w << 1.0, 0.5, 0.4, 0.3, 0.2, 0.1;
+    double wsum = w.sum();
+    for (int j = 0; j < nreal; j++) { pd.col(j) *= sqrt(w[j]); od.col(j) *= sqrt(w[j]); }
+    Eigen::VectorXd q(nobs);
+    q << 1.0, 2.0, 0.5, 1.5;
+    Eigen::DiagonalMatrix<double, Eigen::Dynamic> wts(q), pinv(Eigen::VectorXd::Ones(npar));
+    double lam = 1.0;
+    // glm approx upgrade, chen and oliver: -dm dd^T (dd dd^T + (lam + 1) I)^-1 W r, with dm and dd
+    // the anomalies times the scale and dd weighted
+    auto ref = [&](double scale)
+    {
+        Eigen::MatrixXd dd = scale * (q.asDiagonal() * od);
+        Eigen::MatrixXd dm = scale * pd;
+        Eigen::MatrixXd M = dd * dd.transpose() + (lam + 1.0) * Eigen::MatrixXd::Identity(nobs, nobs);
+        Eigen::MatrixXd rhs = q.asDiagonal() * ores;
+        Eigen::MatrixXd u = -dm * dd.transpose() * M.ldlt().solve(rhs);
+        return Eigen::MatrixXd(u.transpose());
+    };
+    auto code = [&](double mm_weight_sum)
+    {
+        Eigen::MatrixXd pr = Eigen::MatrixXd::Zero(npar, nreal), pdc = pd, odc = od, orc = ores;
+        Eigen::MatrixXd oerr = Eigen::MatrixXd::Zero(nobs, nreal), Am, up;
+        vector<string> on, pn;
+        UpgradeThread::ensemble_solution(1, 0, 100, 0, 0, false, true, true, lam, 1.0e-12, pr, pdc, Am, orc, odc, up, oerr,
+            wts, pinv, on, pn, 0.0, mm_weight_sum, PestppOptions::EIGEN);
+        return up;
+    };
+    try
+    {
+        Eigen::MatrixXd u_w = code(wsum), u_unw = code(-1.0);
+        Eigen::MatrixXd r_w = ref(1.0 / sqrt(wsum - 1.0)), r_n = ref(1.0 / sqrt(double(nreal - 1)));
+        double un = r_n.cwiseAbs().maxCoeff();
+        bool shape_ok = (u_w.rows() == r_w.rows()) && (u_w.cols() == r_w.cols()) && (u_unw.rows() == r_n.rows()) && (u_unw.cols() == r_n.cols());
+        CHK(shape_ok, "upgrade is realizations x pars");
+        if (!shape_ok) return;
+        stringstream ss;
+        ss << "no realization weights (mm_weight_sum -1): upgrade matches the reference with 1/sqrt(num_reals - 1), relative difference "
+           << ((u_unw - r_n).cwiseAbs().maxCoeff() / un);
+        CHK((u_unw - r_n).cwiseAbs().maxCoeff() < 1.0e-8 * un, ss.str());
+        double d_w = (u_w - r_w).cwiseAbs().maxCoeff() / r_w.cwiseAbs().maxCoeff();
+        double d_n = (u_w - r_n).cwiseAbs().maxCoeff() / un;
+        double d_same = (u_w - u_unw).cwiseAbs().maxCoeff();
+        ss.str("");
+        ss << "realization weights summing to " << wsum << " over " << nreal << " realizations: upgrade should use 1/sqrt(sum(w) - 1) = "
+           << (1.0 / sqrt(wsum - 1.0)) << ", relative difference from that reference is " << d_w << " (expected < 1e-8); from the reference with 1/sqrt(num_reals - 1) = "
+           << (1.0 / sqrt(double(nreal - 1))) << " it is " << d_n << "; max difference between the call with mm_weight_sum " << wsum
+           << " and the call with -1 is " << d_same << "; second realization, first par got " << u_w(1, 0) << " expected " << r_w(1, 0)
+           << " (EnsembleMethodUtils.cpp:2333, the branch asks for mm_weight_sum < 1.0)";
+        CHK(d_w < 1.0e-8, ss.str());
+    }
+    catch (const exception& e)
+    {
+        CHK(false, string("mm weight sum scale: threw: ") + e.what());
+    }
+}
+
+// the ies solve probe, with the localizer's own case map when a localizer is in use
+struct RevSolveProbe : public IesSolveProbe
+{
+    using IesSolveProbe::IesSolveProbe;
+    bool loc_on() const { return use_localizer; }
+    int n_cases = 0;
+    Eigen::MatrixXd upgrade_rev(double cur_lam, double mm_alpha)
+    {
+        ParameterEnsemble pe_upgrade(pe.get_pest_scenario_ptr(), &rand_gen,
+            pe.get_eigen(vector<string>(), act_par_names, false), pe.get_real_names(), act_par_names);
+        pe_upgrade.set_zeros();
+        pe_upgrade.set_trans_status(pe.get_trans_status());
+        ObservationEnsemble oe_upgrade(oe.get_pest_scenario_ptr(), &rand_gen,
+            oe.get_eigen(vector<string>(), act_obs_names, false), oe.get_real_names(), act_obs_names);
+        Eigen::MatrixXd Am;
+        unordered_map<string, pair<vector<string>, vector<string>>> loc_map;
+        if (use_localizer)
+            loc_map = localizer.get_localanalysis_case_map(iter, act_obs_names, act_par_names, oe_upgrade, pe,
+                performance_log, file_manager.rec_ofstream());
+        else
+            loc_map["all"] = make_pair(act_obs_names, act_par_names);
+        n_cases = (int)loc_map.size();
+        EnsembleSolver es(performance_log, file_manager, pest_scenario, pe, oe_upgrade, oe_base, weights,
+            localizer, parcov, Am, ph, use_localizer, iter, act_par_names, act_obs_names, get_reg_factor());
+        if (mm_alpha > 0.0)
+        {
+            es.update_multimodal_components(mm_alpha);
+            es.solve_multimodal(1, cur_lam, true, pe_upgrade, loc_map, mm_alpha);
+        }
+        else
+            es.solve(1, cur_lam, true, pe_upgrade, loc_map);
+        return *pe_upgrade.get_eigen_ptr();
+    }
+};
+
+// localized multimodal solve: a localizer where every obs informs every par takes nothing
+// away, so the upgrade should be the non-localized multimodal upgrade.  the non-localized
+// multimodal solve centres the anomalies on the realization being upgraded; the localized
+// one re-initializes with an empty center_on (EnsembleMethodUtils.cpp:1064), which centres
+// on the mean of the local group
+static void test_rev_solve_mm_localized_centering()
+{
+    cout << "[localized multimodal solve with an all-ones localizer matches the non-localized one]" << endl;
+    string name = "selftest_rev_solve_mmloc";
+    int nreal = 12;
+    vector<string> onames = { "O1", "O2", "O3", "O4" };
+    {
+        std::mt19937 g(11);
+        std::uniform_real_distribution<double> ud(0.05, 0.95);
+        std::normal_distribution<double> nd(0.0, 0.1);
+        vector<double> ovals = { 0.3, 0.6, 0.9, 0.2 };
+        ofstream fp(name + "_pe.csv"), fo(name + "_oe.csv");
+        fp << "real_name,p1,p2" << endl;
+        fo << "real_name";
+        for (auto& o : onames) fo << "," << o;
+        fo << endl;
+        for (int k = 0; k < nreal; k++)
+        {
+            fp << k << "," << ud(g) << "," << ud(g) << endl;
+            fo << k;
+            for (auto v : ovals) fo << "," << v + nd(g);
+            fo << endl;
+        }
+        ofstream fl(name + "_loc.csv");
+        fl << "obsnme,p1,p2" << endl;
+        for (auto& o : onames) fl << pest_utils::lower_cp(o) << ",1.0,1.0" << endl;
+    }
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double p1 = pars.get_rec("P1"), p2 = pars.get_rec("P2");
+        obs.update_rec("O1", p1);
+        obs.update_rec("O2", p2);
+        obs.update_rec("O3", p1 + p2);
+        obs.update_rec("O4", p1 * p2);
+    };
+    // u[0] standard solve, u[1] multimodal alpha 1.0, u[2] multimodal alpha 0.5
+    vector<double> alphas = { 0.0, 1.0, 0.5 };
+    vector<Eigen::MatrixXd> u_noloc, u_loc;
+    bool loc_used = false, noloc_used = true;
+    int loc_cases = 0;
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        for (int with_loc = 0; with_loc < 2; with_loc++)
+        {
+            string cname = name + (with_loc ? "_b" : "_a");
+            vector<string> opts = { "++ies_num_reals(" + to_string(nreal) + ")", "++ies_include_base(false)",
+                "++ies_par_en(" + name + "_pe.csv)", "++ies_obs_en(" + name + "_oe.csv)", "++ies_num_threads(1)" };
+            if (with_loc)
+                opts.push_back("++ies_localizer(" + name + "_loc.csv)");
+            kt_write_pst(cname, { "p1 none relative 0.5 0.0 1.0 pg 1.0 0.0 1",
+                                  "p2 none relative 0.5 0.0 1.0 pg 1.0 0.0 1" }, {},
+                { "o1 0.3 1.0 og", "o2 0.6 2.0 og", "o3 0.9 0.5 og", "o4 0.2 1.5 og" }, { "og" }, {}, opts);
+            where = string("startup ") + (with_loc ? "with" : "without") + " the localizer";
+            ofstream flog(cname + "_perf.log");
+            PerformanceLog pfm(flog);
+            FileManager fm(cname);
+            ofstream& frec = fm.open_ofile_ext("rec");
+            Pest p;
+            kt_load(p, cname, frec);
+            p.get_control_info_4_mod().noptmax = 1;
+            p.check_inputs(frec);
+            OutputFileWriter ofw(fm, p);
+            p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+            InProcessRunManager rm(cname + ".rns", model);
+            rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+            RevSolveProbe ies(p, fm, ofw, &pfm, &rm);
+            ies.initialize();
+            if (with_loc) loc_used = ies.loc_on(); else noloc_used = ies.loc_on();
+            for (double a : alphas)
+            {
+                where = string("solve ") + (with_loc ? "with" : "without") + " the localizer, multimodal alpha " + to_string(a);
+                Eigen::MatrixXd u = ies.upgrade_rev(1.0, a);
+                (with_loc ? u_loc : u_noloc).push_back(u);
+            }
+            if (with_loc) loc_cases = ies.n_cases;
+        }
+        cout.rdbuf(old);
+        CHK(loc_used && !noloc_used, "the localizer is in use in the second run only (" + to_string(loc_cases) + " localizer cases)");
+        CHK(u_noloc[0].allFinite() && u_noloc[0].cwiseAbs().maxCoeff() > 0.0, "the standard upgrade is finite and not zero");
+        double d0 = (u_loc[0] - u_noloc[0]).cwiseAbs().maxCoeff() / u_noloc[0].cwiseAbs().maxCoeff();
+        stringstream ss;
+        ss << "standard solve: an all-ones localizer gives the non-localized upgrade (relative difference " << d0 << ")";
+        CHK(d0 < 1.0e-8, ss.str());
+        for (int k = 1; k < (int)alphas.size(); k++)
+        {
+            double d = (u_loc[k] - u_noloc[k]).cwiseAbs().maxCoeff() / u_noloc[k].cwiseAbs().maxCoeff();
+            ss.str("");
+            ss << "multimodal solve, ies_multimodal_alpha " << alphas[k] << ": an all-ones localizer should give the non-localized "
+               << "multimodal upgrade (anomalies centred on the realization being upgraded), relative difference is " << d
+               << ", expected < 1e-8; first realization p1 upgrade " << u_loc[k](0, 0) << " with the localizer, "
+               << u_noloc[k](0, 0) << " without (EnsembleMethodUtils.cpp:1064 centres on the mean of the local group)";
+            // with every realization in the local group and the same weights, mean centring is the standard solve
+            if (alphas[k] == 1.0)
+                ss << "; the localized multimodal upgrade differs from the standard (mean centred) upgrade by "
+                   << ((u_loc[k] - u_noloc[0]).cwiseAbs().maxCoeff() / u_noloc[0].cwiseAbs().maxCoeff()) << " relative";
+            CHK(d < 1.0e-8, ss.str());
+        }
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "mm localized centering: threw during " + where + ": " + e.what());
+    }
+    kt_cleanup_prefix(name);
+}
+
+// mda noise: emerick and reynolds 2013 perturb the obs at each iteration with noise of
+// variance alpha * C_d, the same variance the gain uses.  the code inflates C_d by alpha in
+// the gain (sqrt(cur_lam) * obs_err) but the residual is sim - (obs + base noise) with the
+// base noise at variance C_d every iteration (L2PhiHandler::get_obs_resid_subset).  scalar
+// linear case d = m, prior N(0,1), obs 1, noise variance 1, two iterations with alpha 2, 2:
+// after iteration 1 the ensemble variance is 4/9 + 2/9 = 2/3 and after iteration 2 the mean
+// is 0.5 (the bayes posterior).  with noise of variance 1 in the residual the variance after
+// iteration 1 is 4/9 + 1/9 = 5/9 and the final mean is 33/69 = 0.478
+static void test_rev_solve_mda_noise_scale()
+{
+    cout << "[mda residual noise has variance alpha * C_d]" << endl;
+    string name = "selftest_rev_solve_mdanoise";
+    int nreal = 2000;
+    {
+        // prior and noise realizations with zero mean, unit variance and no cross correlation
+        std::mt19937 g(3);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        Eigen::VectorXd m(nreal), e(nreal);
+        for (int k = 0; k < nreal; k++) { m[k] = nd(g); e[k] = nd(g); }
+        m.array() -= m.mean();
+        e.array() -= e.mean();
+        e -= (e.dot(m) / m.squaredNorm()) * m;
+        m *= sqrt(double(nreal - 1)) / m.norm();
+        e *= sqrt(double(nreal - 1)) / e.norm();
+        ofstream fp(name + "_pe.csv"), fo(name + "_oe.csv");
+        fp << setprecision(17) << "real_name,p1" << endl;
+        fo << setprecision(17) << "real_name,o1" << endl;
+        for (int k = 0; k < nreal; k++)
+        {
+            fp << k << "," << m[k] << endl;
+            fo << k << "," << 1.0 + e[k] << endl;
+        }
+    }
+    kt_write_pst(name, { "p1 none relative 0.0 -50.0 50.0 pg 1.0 0.0 1" }, {},
+        { "o1 1.0 1.0 og" }, { "og" }, {},
+        { "++ies_num_reals(" + to_string(nreal) + ")", "++ies_include_base(false)",
+          "++ies_par_en(" + name + "_pe.csv)", "++ies_obs_en(" + name + "_oe.csv)",
+          "++ies_use_mda(true)", "++ies_mda_init_fac(2.0)", "++ies_mda_dec_fac(1.0)",
+          "++lambda_scale_fac(1.0)", "++ies_num_threads(1)" });
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        obs.update_rec("O1", pars.get_rec("P1"));
+    };
+    auto stats = [](const Eigen::VectorXd& v, double& mean, double& var)
+    {
+        mean = v.mean();
+        var = (v.array() - mean).square().sum() / double(v.size() - 1);
+    };
+    stringstream cap;
+    streambuf* old = cout.rdbuf(cap.rdbuf());
+    string where = "startup";
+    try
+    {
+        ofstream flog(name + "_perf.log");
+        PerformanceLog pfm(flog);
+        FileManager fm(name);
+        ofstream& frec = fm.open_ofile_ext("rec");
+        Pest p;
+        kt_load(p, name, frec);
+        p.get_control_info_4_mod().noptmax = 2;
+        p.check_inputs(frec);
+        OutputFileWriter ofw(fm, p);
+        p.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::IES, frec);
+        InProcessRunManager rm(name + ".rns", model);
+        rm.initialize(p.get_base_par_tran_seq().ctl2model_cp(p.get_ctl_parameters()), p.get_ctl_observations());
+        IesSolveProbe ies(p, fm, ofw, &pfm, &rm);
+        where = "initialize";
+        ies.initialize();
+        double m0, v0, m1 = 0.0, v1 = 0.0, m2, v2;
+        stats(ies.pars().get_eigen_ptr()->col(0), m0, v0);
+        where = "the two mda iterations";
+        ies.iterate_2_solution();
+        stats(ies.pars().get_eigen_ptr()->col(0), m2, v2);
+        int n2 = ies.pars().shape().first;
+        // the par ensemble after the first iteration, from the file the run saves
+        int n1 = 0;
+        {
+            ifstream f(name + ".1.par.csv");
+            string line;
+            getline(f, line);
+            vector<double> vals;
+            while (getline(f, line))
+            {
+                size_t k = line.find(',');
+                if (k == string::npos) continue;
+                vals.push_back(stod(line.substr(k + 1)));
+            }
+            n1 = (int)vals.size();
+            if (n1 > 1)
+            {
+                Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(vals.data(), n1);
+                stats(v, m1, v1);
+            }
+        }
+        cout.rdbuf(old);
+        stringstream ss;
+        ss << "prior ensemble has mean 0 and variance 1 (got " << m0 << ", " << v0 << ")";
+        CHK(abs(m0) < 1.0e-8 && abs(v0 - 1.0) < 1.0e-8, ss.str());
+        CHK(n1 == nreal && n2 == nreal, "every realization is in the par ensemble after both iterations (" + to_string(n1) + ", " + to_string(n2) + ")");
+        ss.str("");
+        ss << "mda iteration 1 (alpha 2): the ensemble mean should be 1/3, got " << m1;
+        CHK(abs(m1 - 1.0 / 3.0) < 0.015, ss.str());
+        ss.str("");
+        ss << "mda iteration 1 (alpha 2): the ensemble variance should be 2/3 = 0.6667 (noise of variance alpha * C_d in the residual), got "
+           << v1 << "; noise of variance C_d gives 5/9 = 0.5556 (EnsembleMethodUtils.cpp:2252, the residual uses the unscaled base noise)";
+        CHK(abs(v1 - 2.0 / 3.0) < 0.08, ss.str());
+        ss.str("");
+        ss << "mda after 2 iterations (alpha 2, 2): the ensemble mean should be the bayes posterior mean 0.5, got " << m2
+           << " (variance " << v2 << ", should be 0.5); noise of variance C_d in the residual gives 33/69 = 0.4783";
+        CHK(abs(m2 - 0.5) < 0.02, ss.str());
+        // the same noise scaled by sqrt(alpha) but not redrawn gets the mean right and leaves the variance at 0.75
+        ss.str("");
+        ss << "mda after 2 iterations (alpha 2, 2): the ensemble variance should be the bayes posterior variance 0.5, got " << v2;
+        CHK(abs(v2 - 0.5) < 0.05, ss.str());
+    }
+    catch (const exception& e)
+    {
+        cout.rdbuf(old);
+        CHK(false, "mda noise scale: threw during " + where + ": " + e.what());
+    }
+    kt_cleanup_prefix(name);
+}
+
+
+// ---- ensemble class findings from the code review (rev_ens) ----------------------------
+// each check states what the result should be, so it fails until the problem is fixed
+
+// ies_save_rescov: the residual covariance has no division by the number of reals, and the
+// shrinkage factor comes out thousands of times too small so the shrunk matrix is the same
+// as the unshrunk one
+static void test_rev_ens_rescov_scaling()
+{
+    cout << "[the residual covariance and its shrunk form (ies_save_rescov)]" << endl;
+    string name = "selftest_rev_ens_rescov";
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og", "o2 1.0 1.0 og", "o3 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(1);
+        int n = 5;
+        // every column has a mean of zero, so centring makes no difference
+        Eigen::MatrixXd x(n, 3);
+        x << -2.0, -2.0, -1.0,
+             -1.0, -1.0, -2.0,
+              0.0,  0.0,  1.0,
+              1.0,  2.0,  0.0,
+              2.0,  1.0,  2.0;
+        ObservationEnsemble res(&p, &rgen, x, { "R0", "R1", "R2", "R3", "R4" }, { "O1", "O2", "O3" });
+        pair<Covariance, Covariance> rc = res.get_empirical_cov_matrices(nullptr);
+        Eigen::MatrixXd first = rc.first.e_ptr()->toDense(), second = rc.second.e_ptr()->toDense();
+        double ss00 = x.col(0).squaredNorm();
+        // the manual does not say n or n-1, so either is taken as right
+        CHK((abs(first(0, 0) - ss00 / double(n - 1)) < 1.0e-10) || (abs(first(0, 0) - ss00 / double(n)) < 1.0e-10),
+            "o1 residuals -2,-1,0,1,2 should give a variance of " + to_string(ss00 / double(n - 1)) + " (n-1) or " +
+            to_string(ss00 / double(n)) + " (n), got " + to_string(first(0, 0)) + " (Ensemble.cpp:518)");
+        // the schafer-strimmer shrinkage factor, worked out here from the same residuals
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+            {
+                if (i == j) continue;
+                Eigen::VectorXd w = x.col(i).cwiseProduct(x.col(j));
+                double sij = w.sum() / double(n - 1);
+                num += (double(n) / pow(double(n - 1), 3)) * (w.array() - w.mean()).square().sum();
+                den += sij * sij;
+            }
+        double lam = min(1.0, max(0.0, num / den));
+        double ratio = second(0, 1) / first(0, 1);
+        CHK(abs(ratio - (1.0 - lam)) < 1.0e-6,
+            "shrunk / unshrunk for the o1,o2 term should be 1 - shrinkage = " + to_string(1.0 - lam) +
+            " (shrinkage " + to_string(lam) + "), got " + to_string(ratio) + " (Ensemble.cpp:521-547)");
+    }
+    catch (exception& e) { CHK(false, string("rescov check threw: ") + e.what()); }
+    frec.close();
+    kt_cleanup(name);
+}
+
+// the value of fixed par pf for realization r0 in a par ensemble file
+static double rev_ens_read_fixed(const string& fname, const string& pname, const string& rname)
+{
+    vector<string> rows, cols;
+    Eigen::MatrixXd m;
+    pest_utils::read_binary(fname, rows, cols, m);
+    int ir = -1, ic = -1;
+    for (int i = 0; i < (int)rows.size(); i++)
+        if (pest_utils::upper_cp(rows[i]) == rname) ir = i;
+    for (int i = 0; i < (int)cols.size(); i++)
+        if (pest_utils::upper_cp(cols[i]) == pname) ic = i;
+    if ((ir < 0) || (ic < 0))
+        throw runtime_error("could not find " + pname + "," + rname + " in " + fname);
+    return m(ir, ic);
+}
+
+// the unordered binary and dense par ensemble writers save a realization's fixed par value
+// with scale and offset applied, the ordered writers save the control file value
+static void test_rev_ens_unordered_fixed_scale()
+{
+    cout << "[fixed par values in the unordered binary and dense par ensemble files]" << endl;
+    string name = "selftest_rev_ens_unordfix";
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "pf fixed relative 3.0 0.0 10.0 pg 2.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    {
+        ofstream f(name + ".csv");
+        f << "real_name,p1,pf" << endl << "r0,1.5,4.0" << endl << "r1,2.0,5.0" << endl;
+    }
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(5);
+        ParameterEnsemble pe(&p, &rgen);
+        pe.from_csv(name + ".csv");
+        string r0 = pest_utils::upper_cp(pe.get_real_names()[0]);
+        double v;
+        pe.to_binary_ordered(name + "_ord.jcb");
+        v = rev_ens_read_fixed(name + "_ord.jcb", "PF", r0);
+        CHK(abs(v - 4.0) < 1.0e-9, "ordered binary: pf for r0 is the csv value 4, got " + to_string(v));
+        pe.to_dense_ordered(name + "_ord.bin");
+        v = rev_ens_read_fixed(name + "_ord.bin", "PF", r0);
+        CHK(abs(v - 4.0) < 1.0e-9, "ordered dense: pf for r0 is the csv value 4, got " + to_string(v));
+        pe.to_binary_unordered(name + "_unord.jcb");
+        v = rev_ens_read_fixed(name + "_unord.jcb", "PF", r0);
+        CHK(abs(v - 4.0) < 1.0e-9, "unordered binary: pf for r0 should be the csv value 4, got " + to_string(v) +
+            " (Ensemble.cpp:3694)");
+        pe.to_dense_unordered(name + "_unord.bin");
+        v = rev_ens_read_fixed(name + "_unord.bin", "PF", r0);
+        CHK(abs(v - 4.0) < 1.0e-9, "unordered dense: pf for r0 should be the csv value 4, got " + to_string(v) +
+            " (Ensemble.cpp:4177)");
+    }
+    catch (exception& e) { CHK(false, string("unordered fixed par check threw: ") + e.what()); }
+    frec.close();
+    kt_cleanup_prefix(name);
+}
+
+// the change limit enforcement reports a shrink ratio of 0 for every realization, because
+// the bounds part returns an empty map (enforce_tied_bounds is false by default) and the
+// lookup makes a 0 for each name
+static void test_rev_ens_chglim_norm_map()
+{
+    cout << "[the shrink ratio reported by the change limit enforcement]" << endl;
+    string name = "selftest_rev_ens_chgnorm";
+    kt_write_pst(name, { "p1 none factor 1.0 0.1 10.0 pg 1.0 0.0 1",
+                         "pf fixed factor 2.0 -1.0 3.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(3);
+        vector<string> rnames{ "R0" }, vnames{ "P1" };
+        Eigen::MatrixXd up(1, 1), last(1, 1);
+        up << 1.5;
+        last << 1.0;
+        ParameterEnsemble pe(&p, &rgen, up, rnames, vnames);
+        ParameterEnsemble other(&p, &rgen, last, rnames, vnames);
+        map<string, double> norm_map = pe.enforce_change_limits_and_bounds(&pfm, other);
+        CHK(abs((*pe.get_eigen_ptr())(0, 0) - 1.5) < 1.0e-12, "a 1.0 -> 1.5 move of p1 is inside the change limit and the bounds, so it is kept");
+        double r = (norm_map.find("R0") != norm_map.end()) ? norm_map["R0"] : -999.0;
+        CHK(abs(r - 1.0) < 1.0e-12, "nothing was shrunk, so the ratio for r0 should be 1, got " + to_string(r) +
+            " (Ensemble.cpp:3357)");
+    }
+    catch (exception& e) { CHK(false, string("change limit ratio check threw: ") + e.what()); }
+    frec.close();
+    flog.close();
+    kt_cleanup(name);
+}
+
+// fill_moment_maps divides by n for the standard deviation, get_diagonal_cov_matrix by n-1
+static void test_rev_ens_moment_std()
+{
+    cout << "[the standard deviation from fill_moment_maps]" << endl;
+    string name = "selftest_rev_ens_momstd";
+    kt_write_pst(name, { "p1 none relative 10.0 0.0 20.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(1);
+        Eigen::MatrixXd m(3, 1);
+        m << 9.0, 10.0, 11.0;
+        ParameterEnsemble pe(&p, &rgen, m, { "R0", "R1", "R2" }, { "P1" });
+        map<string, double> mean_map, std_map;
+        pe.fill_moment_maps(mean_map, std_map);
+        CHK(abs(mean_map["P1"] - 10.0) < 1.0e-12, "values 9, 10, 11 have a mean of 10");
+        double var = pe.get_diagonal_cov_matrix().e_ptr()->coeff(0, 0);
+        CHK(abs(std_map["P1"] - sqrt(var)) < 1.0e-10,
+            "values 9, 10, 11: the std should be 1 (n-1), the same as sqrt of get_diagonal_cov_matrix (" +
+            to_string(sqrt(var)) + "), got " + to_string(std_map["P1"]) + " (Ensemble.cpp:735)");
+    }
+    catch (exception& e) { CHK(false, string("moment std check threw: ") + e.what()); }
+    frec.close();
+    kt_cleanup(name);
+}
+
+// the autoadaloc csv (ies_verbose_level > 1) has n-1 background correlation columns that are
+// never filled in.  the manual says they are the correlations with the obs ensemble
+// circularly shifted 1 to n-1 places
+static void test_rev_ens_autoadaloc_bg_columns()
+{
+    cout << "[the background correlation columns of the autoadaloc csv]" << endl;
+    string name = "selftest_rev_ens_aal";
+    kt_write_pst(name, { "p1 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og", "o2 1.0 1.0 og" }, { "og" }, {},
+                 { "++ies_autoadaloc(true)", "++ies_verbose_level(2)" });
+    ofstream flog(name + "_perf.log");
+    PerformanceLog pfm(flog);
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(1);
+        int n = 6;
+        Eigen::MatrixXd pm(n, 2), om(n, 2);
+        pm << 1.0, 0.3,
+              2.0, -1.2,
+              3.5, 0.8,
+              4.0, 2.1,
+              5.5, -0.4,
+              7.0, 1.0;
+        // o1 follows p1 closely so at least one entry is kept
+        om << 1.1, 2.0,
+              2.3, 0.5,
+              3.2, -1.0,
+              4.4, 0.7,
+              5.1, 1.9,
+              7.2, -0.6;
+        vector<string> rnames{ "R0", "R1", "R2", "R3", "R4", "R5" }, pnames{ "P1", "P2" }, onames{ "O1", "O2" };
+        ParameterEnsemble pe(&p, &rgen, pm, rnames, pnames);
+        ObservationEnsemble oe(&p, &rgen, om, rnames, onames);
+        Localizer loc(&p);
+        loc.initialize(&pfm, frec);
+        loc.get_localanalysis_case_map(1, onames, pnames, oe, pe, &pfm, frec);
+        // the reference background correlations of p1 with o1
+        Eigen::VectorXd pa = pm.col(0).array() - pm.col(0).mean(), oa = om.col(0).array() - om.col(0).mean();
+        double sp = sqrt(pa.squaredNorm() / double(n - 1)), so = sqrt(oa.squaredNorm() / double(n - 1));
+        vector<double> ref;
+        for (int k = 1; k < n; k++)
+        {
+            double s = 0.0;
+            for (int i = 0; i < n; i++)
+                s += pa[i] * oa[(i + k) % n];
+            ref.push_back(s / (double(n - 1) * sp * so));
+        }
+        sort(ref.begin(), ref.end());
+        ifstream f(name + ".1.autoadaloc.csv");
+        CHK(f.good(), "the autoadaloc csv was written");
+        string line;
+        vector<double> got;
+        bool found = false, parsed = true;
+        string raw;
+        while (getline(f, line))
+        {
+            vector<string> t;
+            pest_utils::tokenize(line, t, ",", false);
+            if ((t.size() < 7) || (pest_utils::upper_cp(t[0]) != "O1") || (pest_utils::upper_cp(t[1]) != "P1"))
+                continue;
+            found = true;
+            for (size_t i = 7; i < t.size(); i++)
+            {
+                raw += " " + t[i];
+                try { got.push_back(stod(t[i])); }
+                catch (...) { parsed = false; }
+            }
+        }
+        f.close();
+        CHK(found && ((int)got.size() == n - 1) && parsed, "the o1,p1 row has " + to_string(n - 1) + " background columns, got " + to_string(got.size()));
+        bool in_range = parsed && ((int)got.size() == n - 1);
+        for (auto& g : got)
+            if (!(isfinite(g) && (abs(g) <= 1.0 + 1.0e-8))) in_range = false;
+        CHK(in_range, "background correlations should all be between -1 and 1, the file has:" + raw + " (Localizer.cpp:1048,1167)");
+        sort(got.begin(), got.end());
+        bool same = ((int)got.size() == n - 1);
+        string refs;
+        for (int i = 0; i < n - 1; i++)
+        {
+            refs += " " + to_string(ref[i]);
+            if (same && !(abs(got[i] - ref[i]) < 1.0e-4)) same = false;
+        }
+        CHK(same, "background correlations of p1 with o1 shifted 1 to 5 places should be (sorted)" + refs +
+            ", the file has:" + raw + " (Localizer.cpp:1048,1167)");
+    }
+    catch (exception& e) { CHK(false, string("autoadaloc csv check threw: ") + e.what()); }
+    frec.close();
+    flog.close();
+    kt_cleanup_prefix(name);
+}
+
+// append_other_rows checks the other ensemble has the same column names as a set, then
+// copies its rows by position
+static void test_rev_ens_append_rows_col_order()
+{
+    cout << "[append_other_rows with the other ensemble's columns in another order]" << endl;
+    string name = "selftest_rev_ens_append";
+    kt_write_pst(name, { "p1 none relative 1.0 0.0 10.0 pg 1.0 0.0 1",
+                         "p2 none relative 1.0 0.0 10.0 pg 1.0 0.0 1" },
+                 {}, { "o1 1.0 1.0 og" }, { "og" }, {});
+    ofstream frec(name + ".rec");
+    try
+    {
+        Pest p;
+        kt_load(p, name, frec);
+        std::mt19937 rgen(1);
+        Eigen::MatrixXd a(1, 2), b(1, 2);
+        a << 1.0, 2.0;   // p1 = 1, p2 = 2
+        b << 5.0, 7.0;   // p2 = 5, p1 = 7
+        ParameterEnsemble pa(&p, &rgen, a, { "R0" }, { "P1", "P2" });
+        ParameterEnsemble pb(&p, &rgen, b, { "R1" }, { "P2", "P1" });
+        bool threw = false;
+        try { pa.append_other_rows(pb); }
+        catch (exception&) { threw = true; }
+        // refusing the mixed order would be fine too, a silent swap is not
+        if (!threw)
+        {
+            Eigen::MatrixXd m = pa.get_eigen(vector<string>{ "R1" }, vector<string>{ "P1", "P2" });
+            CHK((abs(m(0, 0) - 7.0) < 1.0e-12) && (abs(m(0, 1) - 5.0) < 1.0e-12),
+                "appended r1 has p1 = 7 and p2 = 5, got p1 = " + to_string(m(0, 0)) + ", p2 = " + to_string(m(0, 1)) +
+                " (Ensemble.cpp:1781)");
+        }
+        else
+            CHK(true, "append_other_rows refuses columns in another order");
+    }
+    catch (exception& e) { CHK(false, string("append column order check threw: ") + e.what()); }
+    frec.close();
+    kt_cleanup(name);
+}
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -12500,6 +14603,31 @@ int main()
     run_test(test_rev_sen_morris_last_run_obs_stats, "test_rev_sen_morris_last_run_obs_stats");
     run_test(test_rev_sen_morris_raw_column_order, "test_rev_sen_morris_raw_column_order");
     run_test(test_rev_opt_stack_risk_index_mirror, "test_rev_opt_stack_risk_index_mirror");
+    run_test(test_rev_mou_spea2_raw_fitness, "test_rev_mou_spea2_raw_fitness");
+    run_test(test_rev_mou_crowding_pi_objective, "test_rev_mou_crowding_pi_objective");
+    run_test(test_rev_mou_spea2_infeasible_fitness, "test_rev_mou_spea2_infeasible_fitness");
+    run_test(test_rev_mou_crowding_constant_objective, "test_rev_mou_crowding_constant_objective");
+    run_test(test_rev_mou_spea2_duplicate_fitness, "test_rev_mou_spea2_duplicate_fitness");
+    run_test(test_rev_mou_selection_order, "test_rev_mou_selection_order");
+    run_test(test_rev_mou_spea2_truncation, "test_rev_mou_spea2_truncation");
+    run_test(test_rev_mou_pso_pbest, "test_rev_mou_pso_pbest");
+    run_test(test_rev_mou_summary_fitness_columns, "test_rev_mou_summary_fitness_columns");
+    run_test(test_rev_da_noniter_state_update_kept, "test_rev_da_noniter_state_update_kept");
+    run_test(test_rev_ies_mda_rejected_alpha, "test_rev_ies_mda_rejected_alpha");
+    run_test(test_rev_da_weight_table_alone, "test_rev_da_weight_table_alone");
+    run_test(test_rev_ies_weight_phi_by_name, "test_rev_ies_weight_phi_by_name");
+    run_test(test_rev_ies_reinflate_factor_sign, "test_rev_ies_reinflate_factor_sign");
+    run_test(test_rev_ies_reinflate_variance, "test_rev_ies_reinflate_variance");
+    run_test(test_rev_da_obs_table_noise, "test_rev_da_obs_table_noise");
+    run_test(test_rev_solve_enif_graph_precision, "test_rev_solve_enif_graph_precision");
+    run_test(test_rev_solve_mm_weight_sum_scale, "test_rev_solve_mm_weight_sum_scale");
+    run_test(test_rev_solve_mm_localized_centering, "test_rev_solve_mm_localized_centering");
+    run_test(test_rev_ens_rescov_scaling, "test_rev_ens_rescov_scaling");
+    run_test(test_rev_ens_unordered_fixed_scale, "test_rev_ens_unordered_fixed_scale");
+    run_test(test_rev_ens_chglim_norm_map, "test_rev_ens_chglim_norm_map");
+    run_test(test_rev_ens_moment_std, "test_rev_ens_moment_std");
+    run_test(test_rev_ens_autoadaloc_bg_columns, "test_rev_ens_autoadaloc_bg_columns");
+    run_test(test_rev_ens_append_rows_col_order, "test_rev_ens_append_rows_col_order");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;

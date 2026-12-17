@@ -515,12 +515,13 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 {
 	//Eigen::MatrixXd rmat = get_obs_resid(oe, false); //dont apply ineq constraints
 	//ObservationEnsemble(Pest *_pest_scenario_ptr, Eigen::MatrixXd _reals, vector<string> _real_names, vector<string> _var_names);
-	Eigen::MatrixXd ercov = reals.transpose() * reals;
-	Covariance rcov(var_names, ercov.sparseView());
+	//the empirical covariance, and the schafer-strimmer (2005) shrinkage of its off-diagonals
+	//toward zero.  both are worked out from the mean-centred values, with n-1
 	Eigen::MatrixXd anom = get_eigen_anomalies();
-    anom = anom * (1.0/double(anom.rows()-1));
-	Eigen::VectorXd wij;
 	double num_reals = static_cast<double>(shape().first);
+	Eigen::MatrixXd ercov = (anom.transpose() * anom) / (num_reals - 1.0);
+	Covariance rcov(var_names, ercov.sparseView());
+	Eigen::VectorXd wij;
 	double wij_sum = 0;
 	double demon = 0;
 	for (int i = 0; i < ercov.rows(); i++)
@@ -544,7 +545,9 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 		}
 	}
 	double scale = (num_reals / ((num_reals - 1.) * (num_reals - 1.) * (num_reals - 1.))) * wij_sum;
-	scale = scale / demon;
+	//no off-diagonals to shrink means full shrinkage; the factor stays between 0 and 1
+	scale = (demon > 0.0) ? scale / demon : 1.0;
+	scale = min(1.0, max(0.0, scale));
 		
 	Covariance rcov_diag;
 	rcov_diag.from_diagonal(rcov);
@@ -732,7 +735,8 @@ void Ensemble::fill_moment_maps(map<string, double>& mean_map, map<string, doubl
 	Eigen::VectorXd mean = reals.colwise().mean();
 	Eigen::MatrixXd mean_diff = get_eigen_anomalies();
 	//std = mean_diff.array().pow(2).colwise().sum().sqrt();
-	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)real_names.size());
+	//the sample standard deviation (n-1), the same as get_diagonal_cov_matrix()
+	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)max((int)real_names.size() - 1, 1));
 	int i = 0;
 	for (auto& name : var_names)
 	{
@@ -1775,10 +1779,19 @@ void Ensemble::append_other_rows(Ensemble &other, bool reset_org_real_names)
 	}
 	reals.conservativeResize(new_real_names.size(), var_names.size());
 
+	//the other ensemble can have the same columns in another order, so they are matched by name
+	vector<string> this_var_names = get_var_names();
+	bool same_order = (other.get_var_names() == this_var_names);
+	Eigen::MatrixXd other_reals;
+	if (!same_order)
+		other_reals = other.get_eigen(vector<string>(), this_var_names);
 	int iother = 0;
 	for (int i = real_names.size(); i < new_real_names.size(); i++)
 	{
-		reals.row(i) = other.get_real_vector(iother);
+		if (same_order)
+			reals.row(i) = other.get_real_vector(iother);
+		else
+			reals.row(i) = other_reals.row(iother);
 		iother++;
 	}
 	real_names = new_real_names;
@@ -3355,8 +3368,14 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 			norm_map[rname] = 1.0;
 	}
 	map<string, double> bounds_norm_map = enforce_bounds(plog, false);
+	//the bounds map only has the realizations that were shrunk to a bound.  a lookup with []
+	//makes a 0 for every other name, which put a ratio of 0 on everything
 	for (auto& n : norm_map)
-		n.second = min(n.second, bounds_norm_map[n.first]);
+	{
+		auto b_it = bounds_norm_map.find(n.first);
+		if (b_it != bounds_norm_map.end())
+			n.second = min(n.second, b_it->second);
+	}
 	return norm_map;
 }
 
@@ -3691,7 +3710,9 @@ void ParameterEnsemble::to_binary_unordered(string file_name)
 			p = pair<string, string>(real_names[irow], fname);
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else
@@ -4174,7 +4195,9 @@ void ParameterEnsemble::to_dense_unordered(string file_name)
 
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else

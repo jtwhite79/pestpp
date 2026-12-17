@@ -2853,7 +2853,8 @@ def _chance_share_check(r, limits, do_asserts=True):
     cons, objs = r["cons"], r["objs"]
     nstack = len(u_stack)
     # the member's own stack quantile, with the same index rule as the code for a greater-than constraint
-    idx = int((1.0 - r["risk"]) * nstack)
+    # (the same place as the less-than index, counted from the other end of the sorted stack)
+    idx = (nstack - 1) - min(int(r["risk"] * nstack), nstack - 1)
 
     def own_quantile(q, big, con):
         return np.sort(_share_con_mean(con, q, big) + _share_con_spread(con, q) * u_stack)[idx]
@@ -2885,7 +2886,7 @@ def _chance_share_check(r, limits, do_asserts=True):
     rng = np.array([bounds[d][1] - bounds[d][0] for d in dvs])
     dv_part = lambda m: ((((dv0[dvs].values - dv1.loc[m, dvs].values) / rng) ** 2).sum(axis=1) / len(dvs))
     out0, out1 = own_run(dv0), own_run(dv1.loc[missing])
-    u_sd = u_stack.std()  # the stack stdev divides by n
+    u_sd = u_stack.std(ddof=1)  # the stack stdev divides by n-1
     scale = {con: _share_con_spread(con, dv0["q"]).mean() * u_sd for con in cons}
     for o in objs:
         scale[o] = np.concatenate([out0[o].values, out1[o].values]).std(ddof=1)
@@ -2923,7 +2924,13 @@ def _chance_share_check(r, limits, do_asserts=True):
     assert bad.shape[0] == 0, "{0} of {1} missing members mapped to a stacked member that isn't the nearest " \
                               "by the blended distance".format(bad.shape[0], df.shape[0])
     # 4. constraints whose spread changes with the dec vars can't be shared exactly, but should be close
+    # the error is (the difference in spread between the member and the one it shares with) times
+    # the stack quantile of u. the limits are from sweeps run when that quantile was the second
+    # lowest stack value; it is the lowest one now, so they are scaled by the ratio of the two
+    u_sorted = np.sort(u_stack)
+    q_scale = max(1.0, abs(u_sorted[idx]) / abs(u_sorted[1]))
     for con, (mean_tol, max_tol) in limits.items():
+        mean_tol, max_tol = mean_tol * q_scale, max_tol * q_scale
         e = df[con + "_err"].abs()
         assert e.mean() < mean_tol, "{0}: mean |error| {1:.3f} over the missing members, limit {2}".format(
             con, e.mean(), mean_tol)
@@ -3016,13 +3023,16 @@ def chance_stack_outlier_warning_test(_exe_path=None, _port=None, _root=None):
     share_lines = [l for l in rec.lower().split("\n") if l.strip().startswith("stack of")]
     assert len(share_lines) > 0 and all("stack_3" in l for l in share_lines), share_lines
     assert "member : stack_real" in rec, "flagged runs not listed in the outlier warning"
-    # warn only: the stacked members' own chance values still use every run. the wild run is the
-    # lowest of 20 and the quantile index is 1, so the value is the lowest of the clean runs
-    idx = int((1.0 - r["risk"]) * len(r["u_stack"])) - 1
+    # warn only: the stacked members' own chance values still use every run. the wild run
+    # (stack_3, 1e5 off every constraint) is the lowest of 20 and the quantile index for risk
+    # 0.95 is 0, so the value is the wild run's
+    nstack = len(r["u_stack"])
+    idx = (nstack - 1) - min(int(r["risk"] * nstack), nstack - 1)
+    assert idx == 0
     for m in stacked:
         q, big = r["dv0"].loc[m, "q"], r["dv0"].loc[m, "big"]
         for con in r["cons"]:
-            own = np.sort(_share_con_mean(con, q, big) + _share_con_spread(con, q) * r["u_stack"])[idx]
+            own = _share_con_mean(con, q, big) + _share_con_spread(con, q) * r["u_stack"][3] - 1.0e5
             assert abs(r["op0"].loc[m, con] - own) < 1.0e-6, "stacked member {0} {1}: {2} vs {3}".format(
                 m, con, r["op0"].loc[m, con], own)
 
