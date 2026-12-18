@@ -830,21 +830,33 @@ void EnsembleSolver::initialize_for_localized_solve(string center_on, vector<int
 
 	//check for the 'center_on' real - it may have been dropped...
 
+	//the obs ensemble row to centre on: the same name, or the row in the same place as the
+	//par ensemble row if the two ensembles have different realization names
+	string obs_center_on = center_on;
 	if (center_on.size() > 0)
 	{
 		if (center_on != MEDIAN_CENTER_ON_NAME)
 		{
-			vector<string> real_names = oe.get_real_names();
-			if (find(real_names.begin(), real_names.end(), center_on) == real_names.end())
-			{
-				message(1,"Warning: 'ies_center_on' real not found in obs en, reverting to mean...");
-				center_on = "";
-			}
-			real_names = pe.get_real_names();
-			if ((center_on.size() > 0) && find(real_names.begin(), real_names.end(), center_on) == real_names.end())
+			vector<string> o_names = oe.get_real_names();
+			vector<string> p_names = pe.get_real_names();
+			auto p_it = find(p_names.begin(), p_names.end(), center_on);
+			if (p_it == p_names.end())
 			{
 				message(1,"Warning: 'ies_center_on' real not found in par en, reverting to mean...");
 				center_on = "";
+				obs_center_on = "";
+			}
+			else if (find(o_names.begin(), o_names.end(), center_on) == o_names.end())
+			{
+				size_t idx = p_it - p_names.begin();
+				if (idx < o_names.size())
+					obs_center_on = o_names[idx];
+				else
+				{
+					message(1,"Warning: 'ies_center_on' real not found in obs en, reverting to mean...");
+					center_on = "";
+					obs_center_on = "";
+				}
 			}
 		}
 	}
@@ -854,7 +866,7 @@ void EnsembleSolver::initialize_for_localized_solve(string center_on, vector<int
 	{
 		obs_resid_map[obs_names[i]] = mat.col(i);
 	}
-	mat = oe.get_eigen_anomalies(oe_real_names, t, center_on);
+	mat = oe.get_eigen_anomalies(oe_real_names, t, obs_center_on);
 	for (int i = 0; i < obs_names.size(); i++)
 	{
 		obs_diff_map[obs_names[i]] = mat.col(i);
@@ -1061,7 +1073,8 @@ void EnsembleSolver::solve_multimodal(int num_threads, double cur_lam, bool use_
             //solve(num_threads,cur_lam,use_glm_form,pe_real,loc_map);
         } else {
             performance_log->log_event("re-initializing solver for localized multimodal upgrade for " + real_name);
-            initialize_for_localized_solve(string(), real_idxs);
+            //centre on the realization being upgraded, the same as the nonlocalized solve does
+            initialize_for_localized_solve(real_name, real_idxs);
             //reset the weight map
             weight_map.clear();
             weight_map.reserve(q_vec.size());
@@ -2330,7 +2343,8 @@ void UpgradeThread::ensemble_solution(const int iter, const int verbose_level,co
         //conditionally use the multimodal weighted effective sample size (sum of realization
         //weights) in place of num_reals when realization weighting is active (mm_weight_sum > 0)
         double scale;
-        if ((mm_weight_sum > 0.0) & (mm_weight_sum < 1.0))
+        //(the centre realization has weight 1, so an active sum is above 1)
+        if (mm_weight_sum > 1.0)
             scale = (1.0 / (sqrt(mm_weight_sum - 1.0)));
         else
             scale = (1.0 / (sqrt(double(num_reals - 1))));
@@ -4752,7 +4766,18 @@ map<string,map<string,double>> L2PhiHandler::get_meas_phi_weight_ensemble(Observ
     map<string,map<string,double>> phi_map;
     vector<string> base_real_names = oe_base->get_real_names(), oe_real_names = oe.get_real_names();
     Eigen::MatrixXd resid = get_obs_resid(oe);// this is (Ho - Hs)
-    Eigen::MatrixXd wmat = weights.get_eigen(vector<string>(),oe.get_var_names());
+    // the weight rows are matched to the obs ensemble rows by realization name, the same as
+    // the residuals are.  (by position only if the weight ensemble has other names)
+    vector<string> w_real_names = weights.get_real_names();
+    set<string> sw_real_names(w_real_names.begin(), w_real_names.end());
+    bool by_name = true;
+    for (auto& n : oe_real_names)
+        if (sw_real_names.find(n) == sw_real_names.end())
+        {
+            by_name = false;
+            break;
+        }
+    Eigen::MatrixXd wmat = weights.get_eigen(by_name ? oe_real_names : vector<string>(),oe.get_var_names());
     assert(oe_real_names.size() == resid.rows());
     int num_threads = pest_scenario->get_pestpp_options().get_ies_num_threads();
     stringstream ss;
@@ -5917,9 +5942,10 @@ void EnsembleMethod::sanity_checks()
 
     for (auto& fac : ppo->get_ies_reinflate_factor())
     {
-        if (fac <= 0.0)
+        // a negative factor down to -1.0 is used with a negative ies_reinflate_num_reals
+        if ((fac == 0.0) || (fac < -1.0))
         {
-            warnings.push_back("reinflation factor <= 0.0");
+            warnings.push_back("reinflation factor is 0.0 or less than -1.0");
         }
         else if (fac > 1.0)
         {
@@ -8862,6 +8888,7 @@ void EnsembleMethod::get_mda_factors(bool last_iter, vector<double>& inflation_f
 	{
 		mda_seg_start = iter;
 		mda_lambdas.clear();
+		mda_rejected.clear();
 		mda_restart = false;
 	}
 	int seg_iter = iter - mda_seg_start + 1;
@@ -8914,8 +8941,12 @@ void EnsembleMethod::get_mda_factors(bool last_iter, vector<double>& inflation_f
 		for (auto& mda_fac : mda_lambdas)
 		{		
 			tot += (1.0 / mda_fac);
+			// a rejected iteration left the par ensemble alone, so its 1/alpha was not spent
 			if (ii<seg_iter)
-				tot_fac1 += (1.0 / mda_fac);
+			{
+				if (mda_rejected.find(ii) == mda_rejected.end())
+					tot_fac1 += (1.0 / mda_fac);
+			}
 			else
 				tot_fac2 += (1.0 / mda_fac);
 			ii += 1;			
@@ -9264,7 +9295,41 @@ UpgradeStatus EnsembleMethod::check_noniterative_shortcut(UpgradeContext& ctx)
 	{
 		message(1, "non-iterative state-estimation detected, not evaluating update ensemble for current cycle");
 		pe = ctx.pe_lams[0];
-		//move the estimated states to the oe, which will then later be transferred back to the pe
+		//move the estimated states to the oe, which will then later be transferred back to the pe.
+		//the update ensemble is not run, so without this the oe still holds the forecast states
+		//and the update is lost when the simulated states go back into the pe at the end of the cycle
+		//only the states that are in the par ensemble can be moved this way.  where the pars
+		//being estimated are final states (linked to the initial states with state_par_link),
+		//the initial states are not in the par ensemble and get their values at the end of the cycle
+		vector<string> pe_var_names = pe.get_var_names();
+		set<string> s_pe_var_names(pe_var_names.begin(), pe_var_names.end());
+		vector<string> t_par_names, t_obs_names;
+		for (int i = 0; i < par_dyn_state_names.size() && i < obs_dyn_state_names.size(); i++)
+		{
+			if (s_pe_var_names.find(par_dyn_state_names[i]) != s_pe_var_names.end())
+			{
+				t_par_names.push_back(par_dyn_state_names[i]);
+				t_obs_names.push_back(obs_dyn_state_names[i]);
+			}
+		}
+		if (t_par_names.size() > 0)
+		{
+			const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
+			Eigen::MatrixXd mat = pe.get_eigen(oe.get_real_names(), t_par_names);
+			if (pe.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+			{
+				Parameters base_pars = pest_scenario.get_ctl_parameters();
+				bts.ctl2numeric_ip(base_pars);
+				for (int i = 0; i < mat.rows(); i++)
+				{
+					Parameters pars = base_pars;
+					pars.update(t_par_names, mat.row(i));
+					bts.numeric2ctl_ip(pars);
+					mat.row(i) = pars.get_data_eigen_vec(t_par_names);
+				}
+			}
+			oe.replace_col_vals(t_obs_names, mat);
+		}
 		ph.update(oe, pe, weights);
         double best_mean = ph.get_representative_phi(L2PhiHandler::phiType::COMPOSITE);
 		best_mean_phis.push_back(best_mean);
@@ -9831,6 +9896,12 @@ UpgradeStatus EnsembleMethod::accept_or_reject(UpgradeContext& ctx, bool use_mda
 			message(0, "only updating realizations with reduced phi");
 			update_reals_by_phi(ctx.pe_lams[ctx.best_idx], ctx.oe_lam_best);
 		}
+		else
+		{
+			// nothing is kept from a rejected mda iteration, so its inflation factor goes
+			// back to the iterations that are left (see get_mda_factors)
+			mda_rejected.insert(iter - mda_seg_start + 1);
+		}
 		ph.update(oe, pe, weights);
 		//re-check phi
 		double new_best_mean;
@@ -10120,7 +10191,8 @@ void EnsembleMethod::reinflate_par_ensemble(double reinflate_factor,int reinflat
 	if (reinflate_num_reals < 0) {
 		message(1,"draw new parameter ensemble from current ensemble of size ",abs(reinflate_num_reals));
 		anoms = pe.get_eigen_anomalies();
-		anoms *= 1.0/sqrt(static_cast<double>(anoms.rows()));
+		// 1/sqrt(N-1), so the new realizations have the variance of the current ensemble
+		anoms *= 1.0/sqrt(static_cast<double>(max((int)anoms.rows() - 1, 1)));
 		Eigen::MatrixXd draws(anoms.rows(),pebase_real_names.size());
 		draws.setZero();
 		performance_log->log_event("making standard normal draws");
@@ -10135,7 +10207,9 @@ void EnsembleMethod::reinflate_par_ensemble(double reinflate_factor,int reinflat
 		performance_log->log_event("making standard normal draws");
 		anoms = (anoms.transpose() * draws).transpose();
 		draws.resize(0,0);
-		if (abs(reinflate_factor) < 1.0) {
+		// a negative factor, down to -1.0, asks for a scaled prior realization to be added to
+		// each new realization.  a positive factor adds nothing here
+		if (reinflate_factor < 0.0) {
 			performance_log->log_event("adding scaled prior anomalies to new ensemble");
 			Eigen::MatrixXd pranoms = pe_base.get_eigen_anomalies(pebase_real_names, pe.get_var_names(),
 				pest_scenario.get_pestpp_options().get_ies_center_on());

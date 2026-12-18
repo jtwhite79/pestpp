@@ -717,7 +717,7 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		//Only add lambda to singular values above the threshhold.  the prior form already has
 		//lambda in its normal matrix, so it is not added again here
 		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT)
-			Sigma = Sigma.array() + (Sigma.cwiseProduct(Sigma).array() * lambda).sqrt();
+			Sigma = Sigma.array() + lambda;
 		output_file_writer.write_svd(Sigma, Vt, lambda, prev_frozen_active_ctl_pars, Sigma_trunc);
 		VectorXd Sigma_inv = Sigma.array().inverse();
 

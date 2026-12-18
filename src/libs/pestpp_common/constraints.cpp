@@ -1325,6 +1325,7 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
                     csv << risk_map[real_name] << "," << stack_mean.at(constraint) << "," << stack_std.at(constraint)
                         << ",";
                     csv << sim.get_rec(constraint) << "," << sim_shifted.get_rec(constraint) << endl;
+                    member_chance_info[real_name][constraint] = make_pair(stack_std.at(constraint), sim_shifted.get_rec(constraint) - sim.get_rec(constraint));
                 }
 			}
 		}
@@ -1558,6 +1559,8 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 					csv << _risk << "," << nmean.at(constraint) << "," << nstd.at(constraint)
 						<< ",";
 					csv << sim.get_rec(constraint) << "," << blended[oname_idx.at(constraint)] << endl;
+					//the stdev is the nearest sharing member's, as in the csv
+					member_chance_info[missing_real_name][constraint] = make_pair(nstd.at(constraint), blended[oname_idx.at(constraint)] - sim.get_rec(constraint));
 				}
 			}
 			if (outlier_share_count.size() > 0)
@@ -1803,9 +1806,9 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 	//get the index (which realization number) represents the risk value according to constraint sense
 	//
 	//the "less than" realization index is just the risk value times the number of reals
-	int lt_idx = int(_risk * cur_num_reals);
-	//the greater than index is the opposite direction
-	int gt_idx = int((1.0 - _risk) * cur_num_reals);
+	int lt_idx = min(int(_risk * cur_num_reals), cur_num_reals - 1);
+	//the greater than index is the same place counted from the other end of the sorted stack
+	int gt_idx = (cur_num_reals - 1) - lt_idx;
 	//the equality constraint risk index
 	int eq_idx = int(0.5 * cur_num_reals);
 	//get the mean-centered anomalies - we want to subtract off the mean 
@@ -1949,20 +1952,17 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	for (int i = 0; i < num_obs_constraints(); ++i)
 	{
 		string name = ctl_ord_obs_constraint_names[i];
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		// one pair of bounds per row: an equality row has both at its residual
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residuals[i]);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residuals[i]);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residuals[i]);
-			constraint_lb.push_back(residuals[i]);
-		}
 	}
 
 
@@ -1971,20 +1971,16 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	{
 		string name = ctl_ord_pi_constraint_names[i];
 		double residual = -constraints_pi.get_pi_rec(name).calc_residual(current_pars);
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residual);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residual);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residual);
-			constraint_lb.push_back(residual);
-		}
 	}
 	current_bounds = pair<vector<double>, vector<double>>(constraint_lb, constraint_ub);
 	return current_bounds;
@@ -2671,7 +2667,7 @@ void Constraints::write_res_file(Observations& constraints, Parameters& pars_and
  * @param echo Description.
  * @param header Description.
  */
-void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, string header)
+void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, string header, string member)
 {
 	/* write chance info to the rec file before undertaking the current iteration process*/
 	if (!get_use_chance())
@@ -2698,17 +2694,42 @@ void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, 
 	ss << setw(12) << "stdev" << setw(12) << "offset";
 	ss << setw(12) << "shifted val" << endl;
 	vector<string> out_of_bounds;
+	//with a stack for each member, the table is for one named member
+	bool per_member = (stack_oe_map.size() > 0) && (member.size() > 0);
+	auto m_it = member_chance_info.find(member);
 	for (int i = 0; i < num_obs_constraints(); ++i)
 	{
 		string name = ctl_ord_obs_constraint_names[i];
 		ss << setw(nsize) << left << name;
 		ss << setw(14) << right << constraint_sense_name[name];
 		ss << setw(12) << constraints_obs[name];
-		ss << setw(12) << post_constraint_stdev[name];
-		ss << setw(12) << post_constraint_offset[name];
+		if (per_member)
+		{
+			//the stdev and shift this member got when it was risk-shifted.  post_constraint_stdev
+			//and post_constraint_offset hold whatever member was shifted last, not this one
+			auto c_it = (m_it == member_chance_info.end()) ? map<string, pair<double, double>>::const_iterator() : m_it->second.find(name);
+			if ((m_it != member_chance_info.end()) && (c_it != m_it->second.end()))
+			{
+				//a space first: a round-off shift like -8.88178e-16 fills all 12 characters
+				ss << " " << setw(11) << c_it->second.first;
+				ss << " " << setw(11) << c_it->second.second;
+			}
+			else
+			{
+				ss << setw(12) << "na";
+				ss << setw(12) << "na";
+			}
+		}
+		else
+		{
+			ss << setw(12) << post_constraint_stdev[name];
+			ss << setw(12) << post_constraint_offset[name];
+		}
 		ss << setw(12) << shifted_obs[name] << endl;
 	}
 
+	if (per_member)
+		ss << "  note: the above are for member '" << member << "'" << ((m_it == member_chance_info.end()) ? ", which has not been risk-shifted yet." : ".") << endl;
 	ss << "  note: The above standard deviations and offset are empirical estimates from the stack." << endl;
 	ss <<"         The 'required' value only applies to constraint quantities." << endl;
 	
@@ -2728,7 +2749,7 @@ void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, 
  * @param echo Description.
  * @param header Description.
  */
-void Constraints::presolve_chance_report(int iter, Observations& current_obs, bool echo, string header)
+void Constraints::presolve_chance_report(int iter, Observations& current_obs, bool echo, string header, string member)
 {
 	/* write chance info to the rec file before undertaking the current iteration process*/
 	if (!get_use_chance())
@@ -2736,7 +2757,7 @@ void Constraints::presolve_chance_report(int iter, Observations& current_obs, bo
 	
 	if (!get_use_fosm())
 	{
-		stack_summary(iter, current_obs, echo, header);
+		stack_summary(iter, current_obs, echo, header, member);
 		return;
 	}
 
@@ -4425,8 +4446,43 @@ pair<Mat, bool> Constraints::get_working_set_constraint_matrix(Parameters& par_a
  */
 void Constraints::augment_constraint_mat_with_pi(Mat& mat, vector<string>& pi_names)
 {
-    
-
+    //a prior information constraint is linear in the pars, so its row of the constraint
+    //jacobian is its factors on the dec vars.  the rows go after the obs constraint rows
+    if (pi_names.size() == 0)
+        return;
+    vector<string> row_names = mat.get_row_names(), col_names = mat.get_col_names();
+    Eigen::MatrixXd dense;
+    if (col_names.size() == 0)
+    {
+        col_names = dec_var_names;
+        dense.resize(0, col_names.size());
+    }
+    else
+        dense = mat.e_ptr()->toDense();
+    map<string, int> col_idx;
+    for (int i = 0; i < col_names.size(); i++)
+        col_idx[col_names[i]] = i;
+    int nrow = dense.rows();
+    Eigen::MatrixXd aug = Eigen::MatrixXd::Zero(nrow + pi_names.size(), col_names.size());
+    if (nrow > 0)
+        aug.topRows(nrow) = dense;
+    for (int i = 0; i < pi_names.size(); i++)
+    {
+        for (auto& atom : constraints_pi.get_pi_rec(pi_names[i]).get_atoms())
+        {
+            //a par that is not a dec var is a constant here
+            auto c_it = col_idx.find(atom.par_name);
+            if (c_it == col_idx.end())
+                continue;
+            if (atom.log_trans)
+                throw_constraints_error("prior information constraint '" + pi_names[i] + "' has a log term for dec var '" +
+                    atom.par_name + "': its gradient is not constant, which is not supported for a working set constraint");
+            aug(nrow + i, c_it->second) = atom.factor;
+        }
+        row_names.push_back(pi_names[i]);
+    }
+    Eigen::SparseMatrix<double> aug_sparse = aug.sparseView();
+    mat = Mat(row_names, col_names, aug_sparse);
 }
 pair<vector<string>,vector<string>> Constraints::get_working_set(Parameters& par_and_dec_vars, Observations& constraints_sim, bool do_shift, double working_set_tol)
 {

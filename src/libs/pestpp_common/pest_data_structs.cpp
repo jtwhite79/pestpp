@@ -1942,6 +1942,11 @@ bool PestppOptions::assign_value_by_key_sqp(const string& key, const string& val
 		sqp_hessian_update_method = org_value;
 		return true;
 	}
+	else if (key == "SQP_BFGS_INITIAL_SCALING")
+	{
+		sqp_bfgs_initial_scaling = org_value;
+		return true;
+	}
 	else if (key == "SQP_FILTER_TOL")
 	{
 		convert_ip(value, sqp_filter_tol);
@@ -2257,6 +2262,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "sqp_subset_size: " << sqp_subset_size << endl;
 	os << "sqp_update_hessian: " << sqp_update_hessian << endl;
 	os << "sqp_hessian_update_method: " << sqp_hessian_update_method << endl;
+	os << "sqp_bfgs_initial_scaling: " << sqp_bfgs_initial_scaling << endl;
 	os << "sqp_alpha_mults:" << endl;
 	for (auto m : sqp_alpha_mults)
 		os << "  " << m << endl;
@@ -2546,6 +2552,7 @@ void PestppOptions::set_defaults_legacy()
 	set_sqp_subset_size(-10);
 	set_sqp_update_hessian(true);
 	set_sqp_hessian_update_method("BFGS");
+	set_sqp_bfgs_initial_scaling("YY_SY");
 	set_sqp_alpha_mults(vector<double>{0.001, 0.005, 0.01, 0.1, 0.5, 1.0});
 	set_sqp_filter_tol(0.001);
 	set_sqp_working_set_tol(0.10);
@@ -3190,6 +3197,9 @@ double draw_standard_normal(std::mt19937& rand_gen)
 	double scale = 1.0 / (rand_gen.max() - rand_gen.min() + 1.0);
 	double v1 = (rand_gen() - rand_gen.min()) * scale;
 	double v2 = (rand_gen() - rand_gen.min()) * scale;
+	// log(0) is -inf: on a zero draw (1 in 2^32) take the next one
+	while (v1 <= 0.0)
+		v1 = (rand_gen() - rand_gen.min()) * scale;
 	
 	double r = sqrt(-2.0 * log(v1));
 	return r * sin(2.0 * pi * v2);

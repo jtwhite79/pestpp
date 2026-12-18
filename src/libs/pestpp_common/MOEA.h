@@ -84,6 +84,13 @@ public:
 	set<string> get_duplicates() { return duplicates;  }
 
 	int get_num_feasible(){ return feas_member_struct.size();}
+	//the infeasible members of the last update() and the size of their violation
+	map<string, double> get_infeas() { return infeas; }
+	//true if first dominates second and they are not the same
+	bool dominates(const map<string, double>& first, const map<string, double>& second)
+	{
+		return first_dominates_second(first, second) && !first_equals_second(first, second);
+	}
 
 private:
 	
@@ -146,14 +153,16 @@ private:
 	double get_obj_sd(const map<string, double>& member, const string& obj_name) const;
 	double dominance_probability(const map<string, double>& first, const map<string, double>& second);
 	double dominance_prob_adhoc(map<string, double>& first, map<string, double>& second);
-	bool prob_pareto, ppd_sort;
-	double ppd_beta;
+	//set by the callers before a sort.  given values here so that update() called on its own
+	//does not sort by whatever was in memory (it went down the ppd path on linux)
+	bool prob_pareto = false, ppd_sort = false;
+	double ppd_beta = 0.5;
 	vector<double> ppd_range;
 
 	//normal pdf/cdf for the PPD dominance probability
 	double std_norm_df(double x, double mu, double sd, bool cumdf);
 	map<string, map<string, double>> fit_lookup;
-	int iter;
+	int iter = 0;
 };
 
 

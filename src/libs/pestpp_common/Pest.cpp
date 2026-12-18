@@ -243,8 +243,15 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 		{
 			par_warnings.push_back(pname + " has 'dercom' > 1, pestpp suite doesn't support 'dercom' > 1, ignoring");
 		}
-		if ((!adj_par) && (prec->chglim != "RELATIVE") && (prec->chglim != "FACTOR"))
+		// fixed and tied pars never use parchglim.  for adjustable pars, enforce_par_limits
+		// only knows these two
+		if ((adj_par) && (prec->chglim != "RELATIVE") && (prec->chglim != "FACTOR"))
+		{
+			if (forgive)
+				par_warnings.push_back(pname + " 'parchglim not in ['factor','relative']: " + prec->chglim);
+			else
 				par_problems.push_back(pname + " 'parchglim not in ['factor','relative']: " + prec->chglim);
+		}
 		
 		if ((prec->ubnd > 0.0) && (prec->lbnd < 0.0))
 		{
@@ -652,7 +659,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 				section = "PLUSPLUS";
 				if (!prior_info_string.empty())
                 {
-                    tokens_to_pi_rec(f_rec,prior_info_string);
+                    // an empty line closes the equation being read
+                    tokens_to_pi_rec(f_rec,string());
                     prior_info_string.clear();
                 }
 			}
@@ -1320,7 +1328,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		// write out last prior information record
 		if (!prior_info_string.empty())
 		{
-			tokens_to_pi_rec(f_rec, line_upper);
+			tokens_to_pi_rec(f_rec, string());
+			prior_info_string.clear();
 		}
 //#ifndef _DEBUG
 //	}
@@ -1561,7 +1570,16 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			to_tie_names = vector<string>(first, last);
 			for (auto pname : to_tie_names)
 			{
-				ratio = ctl_parameters[pname] / ctl_parameters[tie_to_name];
+				// same rule as the tied pars listed in the control file: a zero
+				// value to tie to means a ratio of 1.0
+				if (ctl_parameters[tie_to_name] == 0.0)
+				{
+					if (ctl_parameters[pname] != 0.0)
+						f_rec << "warning: tie_by_group: '" << pname << "' is tied to '" << tie_to_name << "' which has an initial value of 0.0, using tied ratio of 1.0" << endl;
+					ratio = 1.0;
+				}
+				else
+					ratio = ctl_parameters[pname] / ctl_parameters[tie_to_name];
 				t_tied->insert(pname, pair<string, double>(tie_to_name, ratio));
 				ctl_parameter_info.get_parameter_rec_ptr_4_mod(pname)->tranform_type = ttied;
 			}
@@ -1685,8 +1703,8 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		//apply facorig correction if needed
 		if (ctl_parameter_info.get_parameter_rec_ptr(p.first)->tranform_type == ParameterRec::TRAN_TYPE::NONE)
 		{
-			if (abs(p.second) < abs(orig_val) * facorig)
-				p.second = orig_val * facorig;
+			// facorig stands in for the current value only.  the value the upgrade wants is
+			// what gets tested against the limits, so it is left alone
 			if (abs(last_val) < abs(orig_val * facorig))
 				last_val = orig_val * facorig;
 		}
@@ -3167,7 +3185,14 @@ void Pest::tokens_to_obs_rec(ofstream& f_rec, const vector<string> &tokens)
 void Pest::tokens_to_pi_rec(ofstream& f_rec, const string& line_upper)
 {
 	string first = line_upper.substr(0, 1);
-	if (!prior_info_string.empty() && first != "&") {
+	// a continuation line: the rest of the line, without the '&', belongs to the equation being read
+	if (first == "&")
+	{
+		prior_info_string.append(" ");
+		prior_info_string.append(line_upper.substr(1));
+		return;
+	}
+	if (!prior_info_string.empty()) {
 		pair<string, string> pi_name_group = prior_info.AddRecord(prior_info_string);
 		ctl_ordered_pi_names.push_back(pi_name_group.first);
 		vector<string>::iterator is = find(ctl_ordered_obs_group_names.begin(), ctl_ordered_obs_group_names.end(), pi_name_group.second);
@@ -3176,10 +3201,6 @@ void Pest::tokens_to_pi_rec(ofstream& f_rec, const string& line_upper)
 			ctl_ordered_obs_group_names.push_back(pi_name_group.second);
 		}
 		prior_info_string.clear();
-	}
-	else if (first == "&") {
-		prior_info_string.append(" ");
-		
 	}
 	prior_info_string.append(line_upper);
 

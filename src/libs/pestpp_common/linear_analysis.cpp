@@ -944,6 +944,10 @@ double LinearAnalysis::prior_prediction_variance(string &pred_name)
 	double val;
 	try
 	{
+		// the prediction vector is in jacobian column order, so parcov has to be too
+		vector<string> jco_names = jacobian.get_col_names();
+		if (jco_names != parcov.get_col_names())
+			parcov = parcov.get(jco_names);
 		Eigen::SparseMatrix<double> result = (*p_iter->second.transpose().e_ptr() * *parcov.e_ptr() * *p_iter->second.e_ptr());
 		val = result.valuePtr()[0];
 	}

@@ -67,8 +67,8 @@ public:
 	void initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_max);
 
 	void presolve_report(int iter, Parameters& current_pars, Observations& current_obs);
-	void stack_summary(int iter, Observations& shifted_obs, bool echo = false, string header = string());
-	void presolve_chance_report(int iter, Observations& current_obs, bool echo=false, string header = string());
+	void stack_summary(int iter, Observations& shifted_obs, bool echo = false, string header = string(), string member = string());
+	void presolve_chance_report(int iter, Observations& current_obs, bool echo=false, string header = string(), string member = string());
 	void presolve_chance_report(int iter, Observations& current_obs, ObservationEnsemble* ensemble_oe, double risk_val, bool echo = false, string header = string());
 	void postsolve_obs_constraints_report(Observations& old_obs, Observations& new_obs, string tag, int iter,
 		map<string, string> status_map=map<string,string>(), map<string, double> price_map=map<string,double>());
@@ -266,6 +266,9 @@ private:
 	map<string, double> prior_constraint_offset;
 	map<string, double> prior_constraint_stdev;
 	map<string, double> post_constraint_offset;
+	//with a stack for each member (opt_chance_points = all): the stack stdev and the shift each
+	//member got the last time it was risk-shifted, by member then constraint, for the summary table
+	map<string, map<string, pair<double, double>>> member_chance_info;
 	map<string, double> post_constraint_stdev;
 
 	map<string, int> stack_pe_run_map;

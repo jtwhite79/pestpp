@@ -425,6 +425,8 @@ public:
 	void set_sqp_update_hessian(bool _flag) { sqp_update_hessian = _flag; }
 	string get_sqp_hessian_update_method()const { return sqp_hessian_update_method; }
 	void set_sqp_hessian_update_method(string _how) { sqp_hessian_update_method = _how; }
+	string get_sqp_bfgs_initial_scaling()const { return sqp_bfgs_initial_scaling; }
+	void set_sqp_bfgs_initial_scaling(string _how) { sqp_bfgs_initial_scaling = _how; }
 	vector<double> get_sqp_alpha_mults() const { return sqp_alpha_mults; } 
 	void set_sqp_alpha_mults(vector<double> _mults) { sqp_alpha_mults = _mults; }
 	double get_sqp_filter_tol() const { return sqp_filter_tol; }
@@ -983,6 +985,7 @@ private:
 	bool sqp_update_hessian;
 	int sqp_num_refined_search_pts;
 	string sqp_hessian_update_method;
+	string sqp_bfgs_initial_scaling;
 	vector<double> sqp_alpha_mults;
 	double sqp_filter_tol;
 	double sqp_working_set_tol;

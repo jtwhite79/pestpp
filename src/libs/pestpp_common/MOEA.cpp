@@ -487,20 +487,75 @@ map<string, double> ParetoObjectives::get_mopso_fitness(vector<string> members, 
  */
 void ParetoObjectives::get_spea2_archive_names_to_keep(int num_members, vector<string>& keep, const ObservationEnsemble& op, const ParameterEnsemble& dp)
 {
+	//the spea2 truncation rule (zitzler et al 2001): take out the member whose nearest neighbour
+	//is closest, ties broken by the second nearest and so on, one member at a time
 	ParameterEnsemble temp_dp = dp;
 	ObservationEnsemble temp_op = op;
-	string rm;
-	map<string, double> kdist = get_spea2_kth_nn_crowding_distance(temp_op, temp_dp);
-	while (keep.size() > num_members)
+	map<string, map<string, double>> ms = get_member_struct(temp_op, temp_dp);
+	map<string, Eigen::VectorXd> ovals;
+	for (auto& k : keep)
 	{
-		temp_dp.keep_rows(keep);
-		temp_op.keep_rows(keep);
-		kdist = get_spea2_kth_nn_crowding_distance(temp_op, temp_dp);
-		sortedset fit_sorted(kdist.begin(), kdist.end(), compFunctor);
-		rm = fit_sorted.begin()->first;
-		keep.erase(remove(keep.begin(), keep.end(), rm), keep.end());
-		//cout << keep.size() << endl;
+		const map<string, double>& mm = ms.at(k);
+		Eigen::VectorXd v(mm.size());
+		int i = 0;
+		for (auto& o : mm)
+			v[i++] = o.second;
+		ovals[k] = v;
 	}
+	//all the distances once, then one member out per pass
+	int n = keep.size();
+	Eigen::MatrixXd dist(n, n);
+	for (int i = 0; i < n; i++)
+		for (int j = 0; j < n; j++)
+			dist(i, j) = (ovals[keep[i]] - ovals[keep[j]]).squaredNorm();
+	vector<bool> alive(n, true);
+	int n_alive = n;
+	// sorted distances from member i to the other members still kept
+	auto sorted_dists = [&](int i)
+	{
+		vector<double> d;
+		for (int j = 0; j < n; j++)
+			if ((j != i) && (alive[j]))
+				d.push_back(dist(i, j));
+		sort(d.begin(), d.end());
+		return d;
+	};
+	while ((n_alive > num_members) && (n_alive > 1))
+	{
+		//the nearest neighbour distance of each member, and the smallest of those
+		vector<double> nearest(n, numeric_limits<double>::max());
+		double smallest = numeric_limits<double>::max();
+		for (int i = 0; i < n; i++)
+		{
+			if (!alive[i])
+				continue;
+			for (int j = 0; j < n; j++)
+				if ((j != i) && (alive[j]) && (dist(i, j) < nearest[i]))
+					nearest[i] = dist(i, j);
+			smallest = min(smallest, nearest[i]);
+		}
+		//the full sorted lists are only needed to split the members that tie
+		int rm = -1;
+		vector<double> rm_dists;
+		for (int i = 0; i < n; i++)
+		{
+			if ((!alive[i]) || (nearest[i] != smallest))
+				continue;
+			vector<double> d = sorted_dists(i);
+			if ((rm == -1) || (lexicographical_compare(d.begin(), d.end(), rm_dists.begin(), rm_dists.end())))
+			{
+				rm = i;
+				rm_dists = d;
+			}
+		}
+		alive[rm] = false;
+		n_alive--;
+	}
+	vector<string> kept;
+	for (int i = 0; i < n; i++)
+		if (alive[i])
+			kept.push_back(keep[i]);
+	keep = kept;
 }
 
 
@@ -653,6 +708,18 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
 	pair<map<string, double>, map<string, double>> fitness_maps = get_spea2_fitness(member_struct);
 	spea2_constrained_fitness_map = fitness_maps.first;
 	spea2_unconstrained_fitness_map = fitness_maps.second;
+
+	//a fitness below 1.0 reads as nondominated.  the duplicates that were dropped have no
+	//entry, which reads as 0.0, the best there is, so they are put behind everything
+	double worst_fitness = 0.0;
+	for (auto& f : spea2_constrained_fitness_map)
+		worst_fitness = max(worst_fitness, f.second);
+	double behind = floor(worst_fitness) + 1.0;
+	for (auto& d : duplicates)
+	{
+		spea2_constrained_fitness_map[d] = 2.0 * behind + 1.0;
+		spea2_unconstrained_fitness_map[d] = 2.0 * behind + 1.0;
+	}
 
 	//remove infeasible solutions - after spea fitness calcs
 	if (check_constraints)
@@ -903,8 +970,9 @@ void ParetoObjectives::write_pareto_summary(string& sum_tag, int generation, Obs
 		if (prob_pareto)
 			sum << "," << nn_map[member];
 		
-		sum << "," << spea2_constrained_fitness_map[member];
+		//same order as the header
 		sum << "," << spea2_unconstrained_fitness_map[member];
+		sum << "," << spea2_constrained_fitness_map[member];
 		if (auto inf_it = infeas.find(member); inf_it != infeas.end())
 		{
 			sum << "," << 0 << "," << inf_it->second;
@@ -1111,6 +1179,9 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(vector<string
 
 		for (auto obj_map : *obs_obj_names_ptr) //need to make sure the SDs are not included
 			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
+		//the prior info objectives count too
+		for (auto obj_map : *pi_obj_names_ptr)
+			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
 	}
 
 	//map<double,string>::iterator start, end;
@@ -1128,6 +1199,9 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(vector<string
 		sortedset::iterator start = crowd_sorted.begin(), last = prev(crowd_sorted.end(), 1);
 
 		obj_range = last->second - start->second;
+		//an objective that is the same for every member says nothing about crowding
+		if (obj_range == 0.0)
+			continue;
 
 		//the obj extrema - makes sure they are retained 
 		crowd_distance_map[start->first] = CROWDING_EXTREME;
@@ -1399,11 +1473,18 @@ pair<map<string, double>, map<string, double>> ParetoObjectives::get_spea2_fitne
 	for (auto& in : infeas)
 		max_infeas = max(max_infeas, in.second);
 
+	//the raw fitness of a member is the summed strength of the members that dominate it, where
+	//the strength of a member is how many members it dominates (zitzler et al 2001)
+	map<string, int> raw_fitness;
+	for (auto& sol_map : solutions_dominated_map)
+		raw_fitness[sol_map.first] = 0;
+	for (auto& sol_map : solutions_dominated_map)
+		for (auto& sol : sol_map.second)
+			raw_fitness[sol] += (int)sol_map.second.size();
+
 	for (auto& sol_map : solutions_dominated_map)
 	{
-		dom = 0;
-		for (auto& sol : sol_map.second)
-			dom = dom + num_dominating_map[sol];
+		dom = raw_fitness[sol_map.first];
 		_unconstrained_fitness_map[sol_map.first] = (double)dom + (1.0/(kdist[sol_map.first] + 2.0)); //convert the distance to density
 		_fitness_map[sol_map.first] = _unconstrained_fitness_map[sol_map.first];
 
@@ -3913,7 +3994,7 @@ void MOEA::initialize_finish()
 		ofstream& f_rec = file_manager.rec_ofstream();
 
 		pair<Parameters, Observations> po_pair = get_optimal_solution(dp, op, opt_member);
-		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ");
+		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ", opt_member);
 	}
 
 	constraints.mou_report(0,dp, op, obs_obj_names,pi_obj_names);
@@ -4591,7 +4672,7 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
 		    file_manager.rec_ofstream() << csum;
 		    string opt_member;
 			pair<Parameters,Observations> po = get_optimal_solution(dp, op, opt_member);
-			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)");
+			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)", opt_member);
 			ObservationEnsemble new_op_shifted = get_chance_shifted_op(ctx.new_dp, ctx.new_op,opt_member);
 			save_populations(ctx.new_dp, new_op_shifted,"chance");
 			ctx.new_op = new_op_shifted;
@@ -4677,7 +4758,8 @@ void MOEA::evaluate_generation(GenerationContext& ctx)
             else {
                 keep.clear();
                 for (auto member : ctx.new_dp.get_real_names()) {
-                    if (fit[member] < 1.0)
+                    auto fit_it = fit.find(member);
+                    if ((fit_it != fit.end()) && (fit_it->second < 1.0))
                         keep.push_back(member);
                 }
                 ss.str("");
@@ -5133,45 +5215,64 @@ void MOEA::initialize_obs_restart_population()
  */
 void MOEA::update_pso_pbest(ParameterEnsemble& _dp, ObservationEnsemble& _op)
 {
+	//a personal best is the best position a particle has ever held.  the position a member
+	//has now takes its place only if the stored one does not dominate it: feasible beats
+	//infeasible, the smaller violation beats the bigger, and otherwise by the objectives
+
+	//how the stored personal bests stand
+	ParameterEnsemble pb_dp = pso_pbest_dp;
+	ObservationEnsemble pb_op = pso_pbest_op;
+	map<string, map<string, double>> pb_struct;
+	map<string, double> pb_infeas;
+	if (pb_dp.shape().first > 0)
+	{
+		objectives.update(pb_op, pb_dp, &constraints);
+		pb_infeas = objectives.get_infeas();
+		pb_struct = objectives.get_members(pb_op, pb_dp);
+	}
+
+	//how the members stand now (this also leaves the sort as it was left before)
 	ParameterEnsemble tdp = _dp;
 	ObservationEnsemble top = _op;
 	objectives.update(top, tdp, &constraints);
 	objectives.get_nsga2_pareto_dominance(-999, _op, _dp, &constraints, prob_pareto, false);
-	Eigen::VectorXd real;
-	string f, s;
-	vector<string> names = _dp.get_real_names();
-	set<string> snames(names.begin(), names.end());
-	names.clear();
-	bool new_dom_old;
-	//vector<string> new_pbest_names;
-	//pso_pbest_dp = _dp;
-	//pso_pbest_op = _op;
-	set<string> duplicates = objectives.get_duplicates();
+	map<string, double> cur_infeas = objectives.get_infeas();
+	map<string, map<string, double>> cur_struct = objectives.get_members(_op, _dp);
 
+	//child -> parent
+	map<string, string> parent_of;
 	for (const auto& lm : current_pso_lineage_map)
-	{
-		
-		f = lm.second; s = lm.first;
-		if ((snames.find(f) == snames.end()) || (snames.find(s) == snames.end()))
-		{
-			names.push_back(f);
-		}
-		else if ((duplicates.find(f) != duplicates.end()) || (duplicates.find(s) != duplicates.end()))
-		{
-			names.push_back(f);
-		}
-		else
-		{
-			new_dom_old = objectives.compare_two(f, s, get_envtype());
-			if (!new_dom_old)
-			{
-				real = pso_pbest_dp.get_real_vector(s);
-				tdp.update_real_ip(f, real);
-				real = pso_pbest_op.get_real_vector(s);
-				top.update_real_ip(f, real);
-			}
-			//new_pbest_names.push_back(lm.first);
+		parent_of[lm.second] = lm.first;
 
+	Eigen::VectorXd real;
+	for (auto& name : _dp.get_real_names())
+	{
+		//whose stored personal best this member carries: its parent's if it is a new child,
+		//its own if it did not move
+		string stored = name;
+		if (auto p_it = parent_of.find(name); p_it != parent_of.end())
+			stored = p_it->second;
+		auto pb_it = pb_struct.find(stored);
+		auto cur_it = cur_struct.find(name);
+		if ((pb_it == pb_struct.end()) || (cur_it == cur_struct.end()))
+			continue;
+		auto pb_inf = pb_infeas.find(stored);
+		auto cur_inf = cur_infeas.find(name);
+		bool keep_stored;
+		if ((pb_inf != pb_infeas.end()) && (cur_inf != cur_infeas.end()))
+			keep_stored = pb_inf->second < cur_inf->second;
+		else if (cur_inf != cur_infeas.end())
+			keep_stored = true;
+		else if (pb_inf != pb_infeas.end())
+			keep_stored = false;
+		else
+			keep_stored = objectives.dominates(pb_it->second, cur_it->second);
+		if (keep_stored)
+		{
+			real = pso_pbest_dp.get_real_vector(stored);
+			tdp.update_real_ip(name, real);
+			real = pso_pbest_op.get_real_vector(stored);
+			top.update_real_ip(name, real);
 		}
 	}
 	pso_pbest_dp = tdp;
@@ -6122,6 +6223,9 @@ vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateTy
 	for (int i = 0; i < _dp.shape().first; i++)
 		r_int_vec.push_back(i);
 	set<int> selected_members;
+	//the members in the order they were drawn - a set hands them back in row order, which
+	//made the lowest row of every draw the first parent
+	vector<int> selected_order;
 	string s1, s2;
 	int tries = 0;
 
@@ -6167,24 +6271,25 @@ vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateTy
 		s2 = real_names[p2_idx];
 		if (_mattype==MouMateType::TOURNAMENT)
 		{
-			if (objectives.compare_two(s1, s2, get_envtype()))
-				selected_members.emplace(p1_idx);
-			else
-				selected_members.emplace(p2_idx);
+			int winner = objectives.compare_two(s1, s2, get_envtype()) ? p1_idx : p2_idx;
+			selected_members.emplace(winner);
+			selected_order.push_back(winner);
 		}
 		else if (_mattype == MouMateType::RANDOM)
 		{
 			selected_members.emplace(p1_idx);
+			selected_order.push_back(p1_idx);
 			if ((int)selected_members.size() == n_distinct)
 				break;
 			selected_members.emplace(p2_idx);
+			selected_order.push_back(p2_idx);
 		}
 		else
 		{
 			throw_moea_error("selector error: unrecognized MouMatingType, should be 'random' or 'tournament'");
 		}
 	}
-	vector<int> members(selected_members.begin(), selected_members.end());
+	vector<int> members = selected_order;
 
 	// Callers index selected[0..num_to_select-1] unconditionally, so the contract is a
 	// fixed-LENGTH result - clamping the count alone would just move the hang to an

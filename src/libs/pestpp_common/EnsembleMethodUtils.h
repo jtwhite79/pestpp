@@ -1021,6 +1021,8 @@ protected:
 	vector<double> best_mean_phis;
 	double best_phi_yet;
 	vector<double> mda_lambdas;
+	// the iterations (counted within the mda segment, from 1) that were rejected
+	set<int> mda_rejected;
 	// esmda schedule segment: the schedule is built over mda_seg_len iterations starting at
 	// iteration mda_seg_start.  the defaults (start 1, length noptmax) are the whole run, which
 	// is what every run without ies_reinflate_solver gets
