@@ -44,6 +44,7 @@
 #include "DaCycleDriver.h"
 #include "MOEA.h"
 #include "SQP.h"
+#include "GPR.h"
 #include "model_interface.h"
 #include "network_package.h"
 #include "utilities.h"
@@ -16380,6 +16381,247 @@ static void test_sqp_bfgs_initial_scaling_auto()
         "and with the same hessian, diagonals " + rev_vec(r_auto.hess.diagonal()) + " and " + rev_vec(r_fix.hess.diagonal()));
 }
 
+// a small design for the gp checks: n points in m inputs in [0, 1], and a response that
+// depends on the first two inputs only
+static void gpsep_data(int n, int m, unsigned int seed, Eigen::MatrixXd& X, Eigen::VectorXd& Z, Eigen::MatrixXd& Xref)
+{
+    mt19937 rng(seed);
+    auto u = [&rng]() { return (double)rng() / 4294967296.0; };
+    X.resize(n, m);
+    Z.resize(n);
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j < m; j++)
+            X(i, j) = u();
+        Z[i] = sin(4.0 * X(i, 0)) + X(i, 1) * X(i, 1) + 0.02 * (u() - 0.5);
+    }
+    Xref.resize(5, m);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < m; j++)
+            Xref(i, j) = u();
+}
+
+// with the same lengthscale on every input, the per-input gp is the single lengthscale gp:
+// same mean, variance and gradients, for all four kernels
+static void test_gpsep_equal_lengthscales_match_single()
+{
+    cout << "[gp with a lengthscale per input: equal lengthscales give the single lengthscale gp]" << endl;
+    Eigen::MatrixXd X, Xref;
+    Eigen::VectorXd Z;
+    gpsep_data(30, 3, 11, X, Z, Xref);
+    for (GPKernel k : { GPKernel::SquaredExponential, GPKernel::Exponential, GPKernel::Matern32, GPKernel::Matern52 })
+    {
+        double dval = 0.4, g = 1.0e-3;
+        GP one;
+        one.build(X, Z, dval, g, k);
+        Eigen::VectorXd m1, s1, m2, s2;
+        Eigen::MatrixXd dm1, ds1, dm2, ds2;
+        one.predict_lite(Xref, m1, s1, &dm1, &ds1);
+        GPSep sep;
+        sep.build(X, Z, k, Eigen::VectorXd::Constant(3, dval), g, vector<int>(), GPSepOptions());
+        sep.predict(Xref, m2, s2, &dm2, &ds2);
+        double e_mean = (m1 - m2).cwiseAbs().maxCoeff();
+        double e_s2 = (s1 - s2).cwiseAbs().maxCoeff() / s1.cwiseAbs().maxCoeff();
+        double e_dm = (dm1 - dm2).cwiseAbs().maxCoeff() / (1.0 + dm1.cwiseAbs().maxCoeff());
+        double e_ds = (ds1 - ds2).cwiseAbs().maxCoeff() / (1.0e-6 + ds1.cwiseAbs().maxCoeff());
+        stringstream ss;
+        ss << gpr_kernel_to_string(k) << ": largest difference in mean " << e_mean << ", variance (relative) " << e_s2
+           << ", mean gradient " << e_dm << ", variance gradient " << e_ds;
+        CHK((e_mean < 1.0e-7) && (e_s2 < 1.0e-7) && (e_dm < 1.0e-6) && (e_ds < 1.0e-6), ss.str());
+        CHK(!sep.get_fit().estimated, gpr_kernel_to_string(k) + ": given lengthscales are reported as not estimated");
+    }
+}
+
+// the gradient the search uses, against central differences of the same function, for every
+// kernel and every prior
+static void test_gpsep_likelihood_gradient()
+{
+    cout << "[gp with a lengthscale per input: likelihood gradient matches finite differences]" << endl;
+    Eigen::MatrixXd X, Xref;
+    Eigen::VectorXd Z;
+    gpsep_data(25, 3, 5, X, Z, Xref);
+    Eigen::VectorXd t(3);
+    for (GPKernel k : { GPKernel::SquaredExponential, GPKernel::Exponential, GPKernel::Matern32, GPKernel::Matern52 })
+        for (GPSepPrior pr : { GPSepPrior::None, GPSepPrior::Gamma, GPSepPrior::Shrink })
+        {
+            GPSepOptions opts;
+            opts.prior = pr;
+            opts.shrink = 2.0;
+            opts.max_iter = 1;
+            GPSep sep;
+            // one search iteration, so the priors are set up; the point checked is our own
+            sep.build(X, Z, k, Eigen::VectorXd(), 1.0e-3, vector<int>(), opts);
+            t << log(0.3), log(0.8), log(1.5);
+            Eigen::VectorXd grad, none;
+            sep.objective(t, &grad);
+            // central differences at three step sizes, keeping the closest for each lengthscale.
+            // the exponential kernel needs the larger steps: round-off in a point's distance to
+            // itself moves its likelihood by about 1e-9, which a step of 1e-5 turns into 1e-4
+            double worst = 0.0;
+            for (int j = 0; j < 3; j++)
+            {
+                double best = numeric_limits<double>::max();
+                for (double h : { 1.0e-5, 1.0e-4, 1.0e-3 })
+                {
+                    Eigen::VectorXd tp = t, tm = t;
+                    tp[j] += h;
+                    tm[j] -= h;
+                    double fd = (sep.objective(tp, nullptr) - sep.objective(tm, nullptr)) / (2.0 * h);
+                    best = min(best, fabs(fd - grad[j]) / (1.0 + fabs(fd)));
+                }
+                worst = max(worst, best);
+            }
+            stringstream ss;
+            ss << gpr_kernel_to_string(k) << ", prior " << gpr_sep_prior_to_string(pr)
+               << ": largest gradient mismatch " << worst;
+            // measured: 1.2e-5 at worst for the exponential kernel (the round-off above), under 1e-5 for the rest
+            CHK(worst < ((k == GPKernel::Exponential) ? 1.0e-4 : 1.0e-5), ss.str());
+        }
+}
+
+// the response uses inputs 1 and 2 only.  the estimated lengthscale of input 3 comes out far
+// longer than the other two, and the fit is at least as good as the single lengthscale fit
+static void test_gpsep_unused_input_gets_long_lengthscale()
+{
+    cout << "[gp with a lengthscale per input: an input the response does not use gets a long lengthscale]" << endl;
+    Eigen::MatrixXd X, Xref;
+    Eigen::VectorXd Z;
+    gpsep_data(60, 3, 3, X, Z, Xref);
+    for (GPSepPrior pr : { GPSepPrior::None, GPSepPrior::Gamma, GPSepPrior::Shrink })
+    {
+        GPSepOptions opts;
+        opts.prior = pr;
+        GPSep sep;
+        sep.build(X, Z, GPKernel::SquaredExponential, Eigen::VectorXd(), 0.0, vector<int>(), opts);
+        const GPSepFit& f = sep.get_fit();
+        Eigen::VectorXd d = sep.get_d();
+        Eigen::VectorXd mean, s2;
+        sep.predict(Xref, mean, s2);
+        stringstream ss;
+        ss << "prior " << gpr_sep_prior_to_string(pr) << ": lengthscales " << d[0] << ", " << d[1] << ", " << d[2]
+           << "; log likelihood " << f.llik << " (single lengthscale " << f.llik_iso << "), " << f.n_iter
+           << " iterations, " << f.n_eval << " evaluations, nugget " << sep.get_g();
+        CHK(f.estimated && f.converged && mean.allFinite() && s2.allFinite(), ss.str() + " - estimated and converged");
+        // the gamma prior pulls long lengthscales back: 5.2 against 2.5 for the next longest here,
+        // where the other two priors give more than 5 times
+        double fac = (pr == GPSepPrior::Gamma) ? 1.5 : 5.0;
+        ss << " - input 3 at least " << fac << " times longer";
+        CHK(d[2] > fac * max(d[0], d[1]), ss.str());
+        CHK(f.llik > f.llik_iso, "prior " + gpr_sep_prior_to_string(pr) + ": better than the single lengthscale fit");
+    }
+}
+
+// a category input: for a 0/1 input the flag changes nothing, and for an input with three
+// levels only "same or different" matters, so renaming the levels changes nothing
+// bounds given for the single lengthscale replace the ones from the design, the prior follows
+// the upper bound, and leaving them out changes nothing
+static void test_gp_lengthscale_bounds()
+{
+    cout << "[gp: bounds given for the single lengthscale]" << endl;
+    Eigen::MatrixXd X, Xref;
+    Eigen::VectorXd Z;
+    gpsep_data(40, 3, 11, X, Z, Xref);
+    for (GPKernel k : { GPKernel::SquaredExponential, GPKernel::Matern52 })
+    {
+        string kn = gpr_kernel_to_string(k);
+        GPPrior base = GPutils::darg(0.0, X, k);
+        GPPrior same = GPutils::darg(0.0, X, k, 1000, 0.0, 0.0);
+        CHK(same.min == base.min && same.max == base.max && same.start == base.start && same.ab1 == base.ab1,
+            kn + ": no bounds given is the same as before");
+
+        GPPrior wide = GPutils::darg(0.0, X, k, 1000, 0.0, 4.0 * base.max);
+        CHK(wide.max == 4.0 * base.max && wide.min == base.min, kn + ": d_max replaces the upper bound only");
+        CHK(abs(wide.ab1 * wide.max - base.ab1 * base.max) < 1.0e-12 * base.ab1 * base.max,
+            kn + ": the prior rate follows the upper bound");
+        GPPrior lo = GPutils::darg(0.0, X, k, 1000, 2.0 * base.start, 0.0);
+        CHK(lo.min == 2.0 * base.start && lo.max == base.max && lo.start == lo.min,
+            kn + ": d_min replaces the lower bound and the start moves inside it");
+
+        bool threw = false;
+        try { GPutils::darg(0.0, X, k, 1000, 2.0 * base.max, 0.0); }
+        catch (const exception&) { threw = true; }
+        CHK(threw, kn + ": a lower bound above the upper bound is refused");
+
+        // the estimate with the design's bounds, then with an upper bound below that estimate
+        GPPrior gpri = GPutils::garg(1.0e-3, Z);
+        GP free_gp;
+        free_gp.build(X, Z, base.start, gpri.start, k);
+        GPutils::optimize_parameters(free_gp, base, gpri, 0);
+        double d_free = free_gp.get_d();
+        double cap = 0.5 * d_free;
+        if (cap > base.min)
+        {
+            GPPrior tight = GPutils::darg(0.0, X, k, 1000, 0.0, cap);
+            GP capped;
+            capped.build(X, Z, tight.start, gpri.start, k);
+            GPutils::optimize_parameters(capped, tight, gpri, 0);
+            stringstream ss;
+            ss << kn << ": the estimate stays at or below a d_max of " << cap << " (free estimate " << d_free
+               << "), got " << capped.get_d();
+            CHK(capped.get_d() <= cap * (1.0 + 1.0e-10) && capped.get_d() >= tight.min, ss.str());
+        }
+        else
+            CHK(false, kn + ": test setup: the free estimate is too close to the lower bound to cap");
+    }
+}
+
+static void test_gpsep_category_input()
+{
+    cout << "[gp with a lengthscale per input: category inputs]" << endl;
+    Eigen::MatrixXd X, Xref;
+    Eigen::VectorXd Z;
+    gpsep_data(30, 2, 7, X, Z, Xref);
+    Eigen::VectorXd dfix(2);
+    dfix << 0.5, 0.7;
+    for (GPKernel k : { GPKernel::SquaredExponential, GPKernel::Matern52 })
+    {
+        // input 2 as 0/1
+        Eigen::MatrixXd Xb = X, Xrb = Xref;
+        for (int i = 0; i < Xb.rows(); i++)
+            Xb(i, 1) = (X(i, 1) > 0.5) ? 1.0 : 0.0;
+        for (int i = 0; i < Xrb.rows(); i++)
+            Xrb(i, 1) = (Xref(i, 1) > 0.5) ? 1.0 : 0.0;
+        GPSep plain, flagged;
+        plain.build(Xb, Z, k, dfix, 1.0e-3, vector<int>(), GPSepOptions());
+        flagged.build(Xb, Z, k, dfix, 1.0e-3, vector<int>{ 0, 1 }, GPSepOptions());
+        Eigen::VectorXd m1, s1, m2, s2;
+        Eigen::MatrixXd dm2, ds2;
+        plain.predict(Xrb, m1, s1);
+        flagged.predict(Xrb, m2, s2, &dm2, &ds2);
+        stringstream ss;
+        ss << gpr_kernel_to_string(k) << ": 0/1 input, flagged against not flagged, largest difference in mean "
+           << (m1 - m2).cwiseAbs().maxCoeff() << ", variance " << (s1 - s2).cwiseAbs().maxCoeff();
+        CHK(((m1 - m2).cwiseAbs().maxCoeff() < 1.0e-8) && ((s1 - s2).cwiseAbs().maxCoeff() < 1.0e-8), ss.str());
+        CHK((dm2.col(1).cwiseAbs().maxCoeff() == 0.0) && (ds2.col(1).cwiseAbs().maxCoeff() == 0.0) &&
+            (dm2.col(0).cwiseAbs().maxCoeff() > 0.0),
+            gpr_kernel_to_string(k) + ": gradients are zero for the category input and not for the other");
+
+        // input 2 with three levels, under two sets of names
+        Eigen::MatrixXd Xa = X, Xc = X, Xra = Xref, Xrc = Xref;
+        auto level = [](double v) { return (v < 0.33) ? 0 : ((v < 0.66) ? 1 : 2); };
+        double names_a[3] = { 0.0, 1.0, 5.0 }, names_c[3] = { 7.0, 3.0, 9.0 };
+        for (int i = 0; i < X.rows(); i++)
+        {
+            Xa(i, 1) = names_a[level(X(i, 1))];
+            Xc(i, 1) = names_c[level(X(i, 1))];
+        }
+        for (int i = 0; i < Xref.rows(); i++)
+        {
+            Xra(i, 1) = names_a[level(Xref(i, 1))];
+            Xrc(i, 1) = names_c[level(Xref(i, 1))];
+        }
+        GPSep ga, gc;
+        ga.build(Xa, Z, k, dfix, 1.0e-3, vector<int>{ 0, 1 }, GPSepOptions());
+        gc.build(Xc, Z, k, dfix, 1.0e-3, vector<int>{ 0, 1 }, GPSepOptions());
+        ga.predict(Xra, m1, s1);
+        gc.predict(Xrc, m2, s2);
+        ss.str("");
+        ss << gpr_kernel_to_string(k) << ": three levels renamed, largest difference in mean "
+           << (m1 - m2).cwiseAbs().maxCoeff() << ", variance " << (s1 - s2).cwiseAbs().maxCoeff();
+        CHK(((m1 - m2).cwiseAbs().maxCoeff() < 1.0e-8) && ((s1 - s2).cwiseAbs().maxCoeff() < 1.0e-8), ss.str());
+    }
+}
+
 int main()
 {
     // unbuffered so a hard crash cannot eat the lines that say where it happened
@@ -16614,6 +16856,11 @@ int main()
     run_test(test_sqp_pi_constraint_log_term_refused_at_start, "test_sqp_pi_constraint_log_term_refused_at_start");
     run_test(test_sqp_bfgs_initial_scaling_values, "test_sqp_bfgs_initial_scaling_values");
     run_test(test_sqp_bfgs_initial_scaling_auto, "test_sqp_bfgs_initial_scaling_auto");
+    run_test(test_gpsep_equal_lengthscales_match_single, "test_gpsep_equal_lengthscales_match_single");
+    run_test(test_gpsep_likelihood_gradient, "test_gpsep_likelihood_gradient");
+    run_test(test_gpsep_unused_input_gets_long_lengthscale, "test_gpsep_unused_input_gets_long_lengthscale");
+    run_test(test_gpsep_category_input, "test_gpsep_category_input");
+    run_test(test_gp_lengthscale_bounds, "test_gp_lengthscale_bounds");
     cout << "\npestpp-selftest: " << (g_fail == 0 ? "PASS" : "FAIL")
          << " (" << (g_total - g_fail) << "/" << g_total << " checks)" << endl;
     return g_fail == 0 ? 0 : 1;
