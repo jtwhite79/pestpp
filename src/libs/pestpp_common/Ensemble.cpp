@@ -5044,7 +5044,6 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 
 	//update the obs ensemble in place from the run manager
 
-	set<int> failed_runs = run_mgr_ptr->get_failed_run_ids();
 	vector<int> failed_real_idxs;
 	run_mgr_pe = ParameterEnsemble(pest_scenario_ptr, rand_gen_ptr);
 	vector<string> par_names = pest_scenario_ptr->get_ctl_parameters().get_keys();
@@ -5069,7 +5068,10 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 	vector<pair<int,int>> resolved = resolve_run_positions(real_run_ids, key_names, real_names.size());
 	for (auto &rr : resolved)
 	{
-		if (failed_runs.find(rr.second) != failed_runs.end())
+		//ask about this run only. get_failed_run_ids() reads the status of every run in storage, and
+		//mou calls this function once per population member for the nested stacks - with 900 members
+		//and 28,000 runs that was 26 million status reads and hours of processing
+		if (run_mgr_ptr->n_run_failures_exceeded(rr.second))
 		{
 			failed_real_idxs.push_back(rr.first);
 		}

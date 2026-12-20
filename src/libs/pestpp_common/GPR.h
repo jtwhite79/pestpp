@@ -159,11 +159,8 @@ public:
 
 	// start, bounds and prior for d, in the units of the kernel (squared distance for the
 	// squared exponential kernel, distance for the others)
-	// the default bounds come from the design's pairwise distances: half the smallest, and
-	// dmax_mult() times the largest (three times, in units of length)
-	// d_min and d_max > 0 replace those bounds; the gamma prior is set from the upper bound in
-	// use, as in laGP
-	static double dmax_mult(GPKernel kernel);
+	// d_min and d_max > 0 replace the bounds taken from the design's pairwise distances; the
+	// gamma prior is set from the upper bound in use, as in laGP
 	static GPPrior darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size = 1000,
 		double d_min = 0.0, double d_max = 0.0);
 	static GPPrior garg(double g_start, const Eigen::VectorXd& Z);

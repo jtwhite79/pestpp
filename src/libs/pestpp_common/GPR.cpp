@@ -384,12 +384,6 @@ double GPutils::gamma_quantile(double a, double p)
 	return mid;
 }
 
-double GPutils::dmax_mult(GPKernel kernel)
-{
-	//three times in units of length - d is a squared lengthscale for the squared exponential
-	return (kernel == GPKernel::SquaredExponential) ? 9.0 : 3.0;
-}
-
 GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size,
 	double d_min, double d_max)
 {
@@ -443,10 +437,7 @@ GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel,
 
 	p.mle = true;
 	p.start = quantile(dvals, 0.1);
-	//the default upper bound is three times the largest distance (in units of length): with
-	//many on/off inputs every pair of points is far apart and the largest distance alone can
-	//hold d back
-	p.max = dmax * dmax_mult(kernel);
+	p.max = dmax;
 	p.min = dmin / 2.0;
 	if (p.min < sqrt(dbl_eps()))
 		p.min = sqrt(dbl_eps());
@@ -1618,12 +1609,11 @@ void GPSep::build(const Eigen::MatrixXd& X_, const Eigen::VectorXd& Z_, GPKernel
 	}
 	g_cur = fit.g_iso;
 
-	//bounds.  the upper one is ten times (in units of length) the design's largest distance,
-	//so an input that does not matter can be switched off.  dp.max already carries the single
-	//lengthscale's default widening, so that is taken back out first
+	//bounds.  the upper one is wider than the single lengthscale gets (ten times, in units
+	//of length), so an input that does not matter can be switched off
 	double wide = (kernel == GPKernel::SquaredExponential) ? 100.0 : 10.0;
 	fit.d_min = (opts.d_min > 0.0) ? opts.d_min : dp.min;
-	fit.d_max = (opts.d_max > 0.0) ? opts.d_max : dp.max / GPutils::dmax_mult(kernel) * wide;
+	fit.d_max = (opts.d_max > 0.0) ? opts.d_max : dp.max * wide;
 	if (fit.d_min >= fit.d_max)
 		throw runtime_error("GPSep::build(): the lower lengthscale bound must be below the upper one");
 	Eigen::VectorXd lo = Eigen::VectorXd::Constant(m, log(fit.d_min));

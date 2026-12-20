@@ -1898,10 +1898,10 @@ class GaussianProcess:
     exponential and matern kernels use r / d, so d is a plain lengthscale.
 
     ``d_min`` and ``d_max`` bound the estimate of ``d``. None takes the bound from the design:
-    half the smallest, and three times the largest, distance between two training points
-    (squared for the squared exponential kernel). The prior on ``d`` is set from the upper
-    bound in use. The upper bound is three times the largest distance, not the largest
-    distance itself, because with many on/off inputs every pair of points is far apart.
+    half the smallest and the largest distance between two training points (squared for the
+    squared exponential kernel). The prior on ``d`` is set from the upper bound in use. With
+    many on/off inputs every pair of points is far apart and the default upper bound can be
+    too short - a ``d_max`` a few times the largest distance lets ``d`` go past it.
     """
 
     def __init__(self, X, Z, kernel="squared_exponential", d=None, g=1.0e-4, verb: int = 0,

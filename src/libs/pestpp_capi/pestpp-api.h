@@ -1360,14 +1360,13 @@ PESTPP_API pestpp_status pestpp_gp_create(const double* X, int n, int m, const d
                                           pestpp_gp_handle* out);
 
 /* pestpp_gp_create() with bounds for the lengthscale estimate. d_min and d_max > 0 replace the
-   bounds taken from the design (half the smallest, and three times the largest, distance
-   between two training points, squared for the squared exponential kernel); <= 0 keeps the
-   design's. The prior on d is set from the upper bound in use. The bounds do nothing when d
-   is held fixed.
+   bounds taken from the design (half the smallest and the largest distance between two
+   training points, squared for the squared exponential kernel); <= 0 keeps the design's. The
+   prior on d is set from the upper bound in use. The bounds do nothing when d is held fixed.
    d_min not below d_max is PESTPP_ERROR.
 
-   With many on/off inputs every pair of points is far apart, which is why the default upper
-   bound is three times the largest distance rather than the largest distance itself. */
+   With many on/off inputs every pair of points is far apart and the design's upper bound can
+   be too short; a d_max a few times the largest distance lets d go past it. */
 PESTPP_API pestpp_status pestpp_gp_create_bounded(const double* X, int n, int m, const double* Z,
                                                   int kernel, double d, double g, double d_min,
                                                   double d_max, int verb, pestpp_gp_handle* out);
@@ -1423,8 +1422,8 @@ typedef enum {
    starts from the single lengthscale fit unless d_start (m values, all > 0) is given. prior is
    a pestpp_gp_sep_prior; shrink is the strength of PESTPP_GP_PRIOR_SHRINK (0 is no pull, and
    it is ignored by the other priors). d_min and d_max bound every lengthscale; <= 0 takes the
-   bound from the design's pairwise distances - the upper one ten times (in units of length)
-   the largest distance, so an input can be switched off. max_iter caps
+   bound from the design's pairwise distances - the upper one ten times wider (in units of
+   length) than the single lengthscale gets, so an input can be switched off. max_iter caps
    the search iterations per pass.
 
    The handle works with pestpp_gp_predict(), pestpp_gp_get_info(), pestpp_gp_destroy() and
