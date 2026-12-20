@@ -87,7 +87,15 @@ public:
 	//queue up chance related runs
 	void add_runs(int iter, Parameters& current_pars, Observations& current_obs, RunManagerAbstract* run_mgr_ptr);
 
-	void add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr);
+	//keep_existing_stacks: the stacks of members that already have one are kept and the new ones are
+	//added to them (opt_chance_points = pareto).  otherwise the new stacks replace what was there
+	void add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr, bool keep_existing_stacks = false);
+	//the members that have a stack of their own
+	vector<string> get_stacked_member_names();
+	//drop the stacks of members that aren't in member_names
+	void keep_only_member_stacks(const set<string>& member_names);
+	//record a stacked member's own (unshifted) run, for members whose stack is run after they were
+	void set_stack_member_sim(const string& member_name, Observations& sim);
 
 	//queue up chance related runs at several points in dev var space
 	//void add_runs_at_multiple_points(RunManagerAbstract* run_mgr_ptr, ParameterEnsemble& pe, vector<string> only_reals = vector<string>());
@@ -231,6 +239,7 @@ private:
 	OutputFileWriter& of_wr;
 	int stack_size;   // starts at opt_stack_size, then re-set to the loaded stack's row count
 	bool stack_runs_processed;
+	bool keep_existing_stacks;   // set by add_runs(): dont clear the member stacks when the new ones are processed
 	double dbl_max;
     map<int,bool> chance_schedule;
 

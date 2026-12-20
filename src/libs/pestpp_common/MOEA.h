@@ -378,6 +378,9 @@ private:
 	vector<int> run_population(ParameterEnsemble& _dp, ObservationEnsemble& _op, bool allow_chance);
 
 	void queue_chance_runs(ParameterEnsemble& _dp);
+	//opt_chance_points = pareto: which members get a stack
+	vector<string> get_space_filling_members(ParameterEnsemble& _dp, int num_members);
+	vector<string> get_pareto_chance_members(int num_members);
 	ObservationEnsemble get_chance_shifted_op(ParameterEnsemble& _dp, ObservationEnsemble& _op, string& opt_member);
 
 	void initialize_pso();

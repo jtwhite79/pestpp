@@ -280,6 +280,7 @@ Constraints::Constraints(Pest& _pest_scenario, FileManager* _file_mgr_ptr, Outpu
 {
 
 	stack_runs_processed = false;
+	keep_existing_stacks = false;
 	stack_pe.set_pest_scenario_ptr(&_pest_scenario);
 	nested_pe.set_pest_scenario_ptr(&_pest_scenario);
 
@@ -748,7 +749,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				
 				//a restart with "all"
-				if ((obs_csv.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() == "ALL"))
+				if ((obs_csv.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() != "SINGLE"))
 				{
 
 					stack_pe.transform_ip(ParameterEnsemble::transStatus::CTL);
@@ -874,7 +875,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
                     stack_size = stack_oe.shape().first;
                 }
 				//a restart with "all"
-				if ((stack_pe_map.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() == "ALL"))
+				if ((stack_pe_map.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() != "SINGLE"))
 				{
 					if (par_csv.size() == 0)
 					{
@@ -3311,7 +3312,8 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		cout << "...processing nested stack runs" << endl;
 		ObservationEnsemble nested_oe;
 		vector<string> keep_nested_names;
-		stack_oe_map.clear();
+		if (!keep_existing_stacks)
+			stack_oe_map.clear();
 		int i = 0;
 		stringstream ss;
 		
@@ -3812,7 +3814,7 @@ void Constraints::add_runs(int iter, Parameters& current_pars, Observations& cur
  * @param current_obs Description.
  * @param run_mgr_ptr Description.
  */
-void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr)
+void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr, bool _keep_existing_stacks)
 {
 	if (!get_use_chance())
 		return;
@@ -3820,9 +3822,13 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	{
 		throw_constraints_error("add_runs() error: FOSM-based chance constraints not supported for ensemble/population-based algorithms");
 	}
+	keep_existing_stacks = _keep_existing_stacks;
 	population_stack_pe_run_map.clear();
-	stack_pe_map.clear();
-	stack_member_sim_map.clear();
+	if (!keep_existing_stacks)
+	{
+		stack_pe_map.clear();
+		stack_member_sim_map.clear();
+	}
 	pfm.log_event("queuing up nested-sets of chance runs for decision-variable ensemble ");
 	
 	Eigen::VectorXd par_vec;
@@ -3831,7 +3837,7 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(real_pars);
 	current_pe.transform_ip(ParameterEnsemble::transStatus::NUM);
 	ofstream& f_rec = file_mgr_ptr->rec_ofstream();
-	f_rec << "queuing up nested sets of chance runs ('opt_chance_points' == 'all') for decision-variable ensemble " << endl;
+	f_rec << "queuing up nested sets of chance runs for " << current_pe.shape().first << " members of the decision-variable ensemble " << endl;
 	cout << "queuing up nested sets of chance runs for decision-variable ensemble " << endl;
 	map<string, int> _stack_pe_run_map;
 	int count = 0;
@@ -3905,6 +3911,37 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	stack_oe.set_real_names(names1, true);
 	
 	
+}
+
+vector<string> Constraints::get_stacked_member_names()
+{
+	vector<string> names;
+	for (auto& s : stack_oe_map)
+		names.push_back(s.first);
+	return names;
+}
+
+void Constraints::keep_only_member_stacks(const set<string>& member_names)
+{
+	vector<string> drop;
+	for (auto& s : stack_oe_map)
+		if (member_names.find(s.first) == member_names.end())
+			drop.push_back(s.first);
+	for (auto& s : stack_pe_map)
+		if ((member_names.find(s.first) == member_names.end()) && (find(drop.begin(), drop.end(), s.first) == drop.end()))
+			drop.push_back(s.first);
+	for (auto& d : drop)
+	{
+		stack_oe_map.erase(d);
+		stack_pe_map.erase(d);
+		stack_member_sim_map.erase(d);
+		population_stack_pe_run_map.erase(d);
+	}
+}
+
+void Constraints::set_stack_member_sim(const string& member_name, Observations& sim)
+{
+	stack_member_sim_map[member_name] = sim;
 }
 
 /**

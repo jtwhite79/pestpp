@@ -2581,6 +2581,53 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		{
 			constraints.add_runs(iter, _dp, obs, run_mgr_ptr);
 		}
+		else if (chancepoints == chancePoints::PARETO)
+		{
+			//the stack is only run at up to opt_chance_pareto_cap members, everyone else shares
+			//those stacks.  a member that already has a stack isn't run again
+			int cap = pest_scenario.get_pestpp_options().get_opt_chance_pareto_cap();
+			vector<string> picked;
+			ParameterEnsemble stack_dp(&pest_scenario, &rand_gen);
+			if (iter == 0)
+			{
+				//nothing has been run yet so there is nothing to rank: fill the dec var space
+				picked = get_space_filling_members(_dp, cap);
+				stack_dp = _dp;
+			}
+			else
+			{
+				//the stacks of members that have left the population aren't kept
+				vector<string> pnames = dp.get_real_names();
+				constraints.keep_only_member_stacks(set<string>(pnames.begin(), pnames.end()));
+				picked = get_pareto_chance_members(cap);
+				stack_dp = dp;
+			}
+			ss.str("");
+			ss << "'opt_chance_points' = PARETO, running the stack at " << picked.size() << " members:";
+			for (auto& p : picked)
+				ss << " " << p;
+			message(1, ss.str());
+			if (picked.size() > 0)
+			{
+				stack_dp.keep_rows(picked);
+				stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, true);
+				if (iter > 0)
+				{
+					//these members were run in an earlier generation, so record their own
+					//(unshifted) outputs for the sharing
+					vector<string> onames = op_unshifted.get_var_names();
+					Observations sim;
+					Eigen::VectorXd vec;
+					for (auto& p : picked)
+					{
+						vec = op_unshifted.get_real_vector(p);
+						sim.update_without_clear(onames, vec);
+						constraints.set_stack_member_sim(p, sim);
+					}
+				}
+			}
+		}
 		 
 		else
 		{
@@ -2588,6 +2635,96 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		}
 
 	}
+}
+
+/**
+ * @brief pick members that fill the dec var space, for the first stack evaluation with
+ * opt_chance_points = pareto.
+ *
+ * the first pick is the member nearest the mean of the population. each later pick is the member
+ * farthest from the ones already picked. distance is in numeric dec var space with each dec var
+ * scaled by its bound range, and the risk dec var is left out - the same as the stack sharing.
+ */
+vector<string> MOEA::get_space_filling_members(ParameterEnsemble& _dp, int num_members)
+{
+	vector<string> rnames = _dp.get_real_names();
+	int nreal = rnames.size();
+	num_members = min(max(num_members, 1), nreal);
+	vector<string> dvnames = dv_names;
+	vector<string>::iterator rit = find(dvnames.begin(), dvnames.end(), RISK_NAME);
+	if (rit != dvnames.end())
+		dvnames.erase(rit);
+	ParameterEnsemble pe_num(_dp);
+	pe_num.transform_ip(ParameterEnsemble::transStatus::NUM);
+	Eigen::MatrixXd mat = pe_num.get_eigen(rnames, dvnames);
+	ParameterInfo pinfo = pest_scenario.get_ctl_parameter_info();
+	vector<string> all_par_names = pest_scenario.get_ctl_ordered_par_names();
+	Parameters lbnd = pinfo.get_low_bnd(all_par_names);
+	Parameters ubnd = pinfo.get_up_bnd(all_par_names);
+	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
+	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
+	for (int k = 0; k < dvnames.size(); k++)
+	{
+		double r = abs(ubnd.get_rec(dvnames[k]) - lbnd.get_rec(dvnames[k]));
+		if (r > 0.0)
+			mat.col(k) /= r;
+		else
+			mat.col(k).setZero();
+	}
+	Eigen::RowVectorXd mean = mat.colwise().mean();
+	vector<double> min_dist(nreal);
+	int idx = 0;
+	for (int i = 0; i < nreal; i++)
+	{
+		min_dist[i] = (mat.row(i) - mean).squaredNorm();
+		if (min_dist[i] < min_dist[idx])
+			idx = i;
+	}
+	vector<int> picked_idx;
+	picked_idx.push_back(idx);
+	for (int i = 0; i < nreal; i++)
+		min_dist[i] = (mat.row(i) - mat.row(idx)).squaredNorm();
+	while (picked_idx.size() < num_members)
+	{
+		idx = 0;
+		for (int i = 0; i < nreal; i++)
+			if (min_dist[i] > min_dist[idx])
+				idx = i;
+		picked_idx.push_back(idx);
+		for (int i = 0; i < nreal; i++)
+			min_dist[i] = min(min_dist[i], (mat.row(i) - mat.row(idx)).squaredNorm());
+	}
+	vector<string> picked;
+	for (auto i : picked_idx)
+		picked.push_back(rnames[i]);
+	return picked;
+}
+
+/**
+ * @brief pick the members of the current population that get a stack, for opt_chance_points =
+ * pareto after the first generation.
+ *
+ * members are taken in the order of the pareto sort (feasible and nondominated first, most
+ * isolated first within a front, so the ends of the front come first), skipping members that
+ * already have a stack, until there are num_members of them.
+ */
+vector<string> MOEA::get_pareto_chance_members(int num_members)
+{
+	num_members = max(num_members, 1);
+	vector<string> stacked = constraints.get_stacked_member_names();
+	set<string> sstacked(stacked.begin(), stacked.end());
+	DomPair dompair = objectives.get_nsga2_pareto_dominance(-999, op, dp, &constraints, prob_pareto, false);
+	vector<string> ordered = dompair.first;
+	ordered.insert(ordered.end(), dompair.second.begin(), dompair.second.end());
+	vector<string> picked;
+	for (auto& name : ordered)
+	{
+		if (picked.size() >= num_members)
+			break;
+		if (sstacked.find(name) == sstacked.end())
+			picked.push_back(name);
+	}
+	return picked;
 }
 
 /**
@@ -3083,10 +3220,20 @@ int MOEA::initialize_prepare()
 		chancepoints = chancePoints::SINGLE;
 		message(1, "'opt_chance_points' = SINGLE, evaluating chance at representative point");
 	}
+	else if (chance_points == "PARETO")
+	{
+		//evaluate the chance constraints at a few members along the pareto front, everyone else shares
+		chancepoints = chancePoints::PARETO;
+		if (ppo->get_opt_chance_pareto_cap() < 1)
+			throw_moea_error("'opt_chance_pareto_cap' must be at least 1");
+		ss.str("");
+		ss << "'opt_chance_points' = PARETO, evaluating chance at up to " << ppo->get_opt_chance_pareto_cap() << " population members";
+		message(1, ss.str());
+	}
 	else
 	{
 		ss.str("");
-		ss << "unrecognized 'opt_chance_points' value :" << chance_points << ", should be 'all' or 'single'";
+		ss << "unrecognized 'opt_chance_points' value :" << chance_points << ", should be 'all', 'single' or 'pareto'";
 		throw_moea_error(ss.str());
 	}
 

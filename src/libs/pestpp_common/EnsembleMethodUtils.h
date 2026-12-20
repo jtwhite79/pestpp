@@ -21,7 +21,7 @@
 #include "MahaPdc.h"
 #include "network_package.h"
 
-enum chancePoints { ALL, SINGLE };
+enum chancePoints { ALL, SINGLE, PARETO };
 
 
 class MmNeighborThread
