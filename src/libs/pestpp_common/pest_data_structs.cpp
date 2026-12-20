@@ -772,6 +772,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	{
 		convert_ip(value, opt_chance_share_dv_weight);
 	}
+	else if (key == "OPT_CHANCE_SHARE_SIZE_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_size_weight);
+	}
 
 	else if (key == "OPT_ITER_DERINC_FAC")
 	{
@@ -2240,6 +2244,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << endl;
 	os << "opt_risk: " << opt_risk << endl;
 	os << "opt_chance_share_dv_weight: " << opt_chance_share_dv_weight << endl;
+	os << "opt_chance_share_size_weight: " << opt_chance_share_size_weight << endl;
 	os << "opt_use_robust: " << opt_use_robust << endl;
 	os << "opt_iter_derinc_fac: " << opt_iter_derinc_fac << endl;
 	os << "opt_direction: " << opt_direction << endl;
@@ -2528,6 +2533,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_constraint_groups(vector<string>());
 	set_opt_risk(0.5);
 	set_opt_chance_share_dv_weight(0.5);
+	set_opt_chance_share_size_weight(0.0);
 	set_opt_use_robust(false);
 	set_opt_direction(1.0);
 	set_opt_iter_tol(0.001);

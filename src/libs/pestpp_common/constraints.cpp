@@ -1352,6 +1352,25 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 				stack_names.push_back(p.first);
 			int nstack = stack_names.size();
 
+			//opt_chance_share_size_weight mixes how big a stacked member's stack is into how near it
+			//counts as. stacks can differ in size (failed stack runs, a stack size that changes with
+			//generation) and a small stack gives a rougher tail value than a large one.  the size part
+			//is 1 - (stack size / largest stack size): 0 for the largest stack, 0.5 for one half that
+			//size.  with a weight of 0.0 (the default) size isn't used at all
+			double size_weight = pest_scenario.get_pestpp_options().get_opt_chance_share_size_weight();
+			if ((size_weight < 0.0) || (size_weight > 1.0))
+				throw_constraints_error("opt_chance_share_size_weight must be between 0.0 and 1.0");
+			vector<double> size_part(nstack, 0.0);
+			if (size_weight > 0.0)
+			{
+				int max_size = 0;
+				for (int j = 0; j < nstack; j++)
+					max_size = max(max_size, stack_oe_map[stack_names[j]].shape().first);
+				if (max_size > 0)
+					for (int j = 0; j < nstack; j++)
+						size_part[j] = 1.0 - ((double)stack_oe_map[stack_names[j]].shape().first / (double)max_size);
+			}
+
 			//dec var part - in numeric (transformed) space, which is how stack_pe_map holds them
 			vector<string> dvnames = dec_var_names;
 			vector<string>::iterator rit = find(dvnames.begin(), dvnames.end(), RISK_NAME);
@@ -1490,10 +1509,13 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 					double dvp = (dv_max > 0.0) ? dv_part[j] / dv_max : 0.0;
 					double outp = (out_max > 0.0) ? out_part[j] / out_max : 0.0;
 					dists[j] = (dv_weight * dvp) + ((1.0 - dv_weight) * outp);
+					if (size_weight > 0.0)
+						dists[j] = ((1.0 - size_weight) * dists[j]) + (size_weight * size_part[j]);
 				}
 
 				//the five nearest stacked members share by inverse distance. an exact match (zero
-				//distance) takes all the weight
+				//distance) takes all the weight.  when stack size is mixed in, zero distance also needs
+				//the largest stack
 				for (int j = 0; j < nstack; j++)
 					order[j] = j;
 				sort(order.begin(), order.end(), [&dists](int a, int b) { return dists[a] < dists[b]; });
@@ -1547,6 +1569,7 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 							continue;
 						frec << "member '" << missing_real_name << "' shares stack of '" << stack_names[j]
 							<< "': dec var part " << dv_part[j] << ", output part " << out_part[j]
+							<< ", stack size part " << size_part[j]
 							<< ", blended distance " << dists[j] << ", weight " << factors[j] << endl;
 					}
 				}

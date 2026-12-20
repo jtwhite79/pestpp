@@ -2685,7 +2685,7 @@ def _share_con_spread(con, q):
 
 
 def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_path=None, _port=None, _root=None,
-                      extra_options=None, outlier=False, noptmax=1):
+                      extra_options=None, outlier=False, noptmax=1, fail_half=False):
     """runs the chance stack-sharing test problem and returns what the checks need.
 
     two dec vars: q (0 to 25) and big (0 to 900), plus n_extra_dv more do-nothing dec vars (0 to
@@ -2704,6 +2704,9 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     outlier=True: adds an uncertain par "bad" (parval1 0) that is 1 in one stack realization
     (stack_3) only. the model takes 1e5 * bad off every constraint, so stack_3 is a wild run in
     every member's stack, like a model run that went bad.
+
+    fail_half=True: the model fails for the last half of the stack realizations when q is above
+    12.5, so the stacked members with q above 12.5 end up with a stack half the size of the others.
     """
     _exe_path = exe_path if _exe_path is None else _exe_path
     _port = port if _port is None else _port
@@ -2725,6 +2728,11 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
         f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
         f.write("q, big, u = v['q'], v['big'], v['u']\n")
         f.write("bad = 1.0e5 * v.get('bad', 0.0)\n")
+        if fail_half:
+            f.write("import os\n")
+            f.write("fail_u = [float(l) for l in open('fail_u.dat')] if os.path.exists('fail_u.dat') else [1.0e30]\n")
+            f.write("if q > 12.5 and min(abs(u - x) for x in fail_u) < 1.0e-8:\n")
+            f.write("    raise Exception('stack run set to fail')\n")
         f.write("with open('out.dat', 'w') as f:\n")
         if concern:
             f.write("    f.write('obj_mix {0:.15e}\\n'.format(0.8 * q + 0.03 * (big - 450.0)))\n")
@@ -2784,6 +2792,8 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
         stack.loc[:, "bad"] = 0.0
         stack.loc["stack_3", "bad"] = 1.0
     stack.to_csv(os.path.join(t_d, "stack.csv"))
+    if fail_half:
+        np.savetxt(os.path.join(t_d, "fail_u.dat"), u_stack[nstack // 2:], fmt="%.15e")
 
     pst.model_command = "python forward_run.py"
     pst.pestpp_options["opt_dec_var_groups"] = "decvars"
@@ -2936,6 +2946,64 @@ def _chance_share_check(r, limits, do_asserts=True):
             con, e.mean(), mean_tol)
         assert e.max() < max_tol, "{0}: largest |error| {1:.3f}, limit {2}".format(con, e.max(), max_tol)
     return df
+
+
+def chance_share_size_weight_test(_exe_path=None, _port=None, _root=None):
+    """opt_chance_share_size_weight mixes stack size into how near a stacked member counts as when
+    a member without a stack shares one. here the stacked members with q above 12.5 lose half of
+    their stack runs, so their stacks have 10 runs and the others have 20. checks that the stacked
+    member mou reports as nearest is the one with the lowest
+        (1 - w) * blended distance + w * (1 - stack size / largest stack size)
+    and that this isn't the same pick as distance alone for at least one member, so the size part
+    is doing something
+    """
+    w = 0.5
+    r = _chance_share_run("chance_share_size", fail_half=True, _exe_path=_exe_path, _port=_port, _root=_root,
+                          extra_options={"opt_chance_share_size_weight": w, "max_run_fail": 1})
+    dvs, bounds, u_stack, dv0, dv1, cons, objs = r["dvs"], r["bounds"], r["u_stack"], r["dv0"], r["dv1"], r["cons"], r["objs"]
+    nstack = len(u_stack)
+    stacked = dv0.index.tolist()
+    missing = [m for m in dv1.index if m not in stacked]
+    assert len(missing) > 0, "no generation 1 members missing from the stack; test isn't exercising the sharing"
+    # how many stack runs each stacked member has left
+    nkeep = np.array([nstack // 2 if dv0.loc[m, "q"] > 12.5 else nstack for m in stacked])
+    print("stack sizes:", dict(zip(stacked, nkeep)))
+    assert len(set(nkeep)) == 2, "the stacked members all have the same stack size; test isn't exercising the size part"
+
+    def own_run(dv):
+        q, big = dv["q"], dv["big"]
+        out = pd.DataFrame({con: _share_con_mean(con, q, big) for con in cons})
+        out["obj_q"] = q
+        out["obj_big"] = (big - 450.0).abs()
+        return out
+
+    # the blended distance, as in _chance_share_check(), but each stacked member's stack stdev is
+    # from the stack runs it has left
+    rng = np.array([bounds[d][1] - bounds[d][0] for d in dvs])
+    out0, out1 = own_run(dv0), own_run(dv1.loc[missing])
+    scale = {}
+    for con in cons:
+        scale[con] = np.mean([_share_con_spread(con, dv0.loc[m, "q"]) * u_stack[:n].std(ddof=1)
+                              for m, n in zip(stacked, nkeep)])
+    for o in objs:
+        scale[o] = np.concatenate([out0[o].values, out1[o].values]).std(ddof=1)
+    outs = [o for o in cons + objs if scale[o] > 0.0]
+    size_part = 1.0 - nkeep / nkeep.max()
+    rows = []
+    for m in missing:
+        dp = (((dv0[dvs].values - dv1.loc[m, dvs].values) / rng) ** 2).sum(axis=1) / len(dvs)
+        op = sum(((out0[o].values - out1.loc[m, o]) / scale[o]) ** 2 for o in outs) / len(outs)
+        dist = r["dv_weight"] * dp / dp.max() + (1.0 - r["dv_weight"]) * op / op.max()
+        score = (1.0 - w) * dist + w * size_part
+        rows.append(dict(member=m, picked=r["picked"].get(m, ""), expected=stacked[int(np.argmin(score))],
+                         by_distance=stacked[int(np.argmin(dist))]))
+    df = pd.DataFrame(rows).set_index("member")
+    print(df)
+    bad = df.loc[df.picked != df.expected]
+    assert bad.shape[0] == 0, "{0} of {1} missing members mapped to a stacked member that isn't the nearest " \
+                              "by the distance and stack size score".format(bad.shape[0], df.shape[0])
+    assert (df.expected != df.by_distance).any(), "stack size didn't change which stacked member is nearest for " \
+                                                  "any member; test isn't exercising the size part"
 
 
 def chance_all_missing_member_test(_exe_path=None, _port=None, _root=None):
