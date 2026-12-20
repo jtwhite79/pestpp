@@ -2685,7 +2685,7 @@ def _share_con_spread(con, q):
 
 
 def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_path=None, _port=None, _root=None,
-                      extra_options=None, outlier=False, noptmax=1, fail_half=False):
+                      extra_options=None, outlier=False, noptmax=1, fail_half=False, extra_files=None):
     """runs the chance stack-sharing test problem and returns what the checks need.
 
     two dec vars: q (0 to 25) and big (0 to 900), plus n_extra_dv more do-nothing dec vars (0 to
@@ -2707,6 +2707,8 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
 
     fail_half=True: the model fails for the last half of the stack realizations when q is above
     12.5, so the stacked members with q above 12.5 end up with a stack half the size of the others.
+
+    extra_files: file name and text of any other files to write in the template folder.
     """
     _exe_path = exe_path if _exe_path is None else _exe_path
     _port = port if _port is None else _port
@@ -2794,6 +2796,10 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     stack.to_csv(os.path.join(t_d, "stack.csv"))
     if fail_half:
         np.savetxt(os.path.join(t_d, "fail_u.dat"), u_stack[nstack // 2:], fmt="%.15e")
+    if extra_files is not None:
+        for fname, text in extra_files.items():
+            with open(os.path.join(t_d, fname), "w") as f:
+                f.write(text)
 
     pst.model_command = "python forward_run.py"
     pst.pestpp_options["opt_dec_var_groups"] = "decvars"
@@ -3066,7 +3072,7 @@ def chance_pareto_first_gen_test(_exe_path=None, _port=None, _root=None):
     for cap in [4, 1]:
         name = "chance_pareto_gen0_cap{0}".format(cap)
         r = _chance_share_run(name, _exe_path=_exe_path, _port=_port, _root=_root,
-                              extra_options={"opt_chance_points": "pareto", "opt_chance_pareto_cap": cap})
+                              extra_options={"opt_chance_points": "pareto", "opt_num_chance_points": cap})
         stacked = _pareto_stacked_members(os.path.join(root, name + "_master"), name, 0)
         expected = _pareto_space_fill(r["dv0"], r["dvs"], r["bounds"], cap)
         print("cap", cap, "stacked", stacked, "expected", expected)
@@ -3094,7 +3100,7 @@ def chance_pareto_no_rerun_test(_exe_path=None, _port=None, _root=None):
     root = test_root if _root is None else _root
     name, cap, ngen = "chance_pareto_no_rerun", 3, 4
     r = _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
-                          extra_options={"opt_chance_points": "pareto", "opt_chance_pareto_cap": cap,
+                          extra_options={"opt_chance_points": "pareto", "opt_num_chance_points": cap,
                                          "opt_recalc_chance_every": 1})
     m_d = os.path.join(root, name + "_master")
     summ = pd.read_csv(os.path.join(m_d, name + ".pareto.summary.csv"))
@@ -3121,6 +3127,93 @@ def chance_pareto_no_rerun_test(_exe_path=None, _port=None, _root=None):
                 assert best.issubset(stacked.keys()), "generation {0}: feasible nondominated members {1} didn't all get a " \
                     "stack".format(gen, sorted(best))
         seen.update(stacked.keys())
+
+
+def chance_all_num_points_test(_exe_path=None, _port=None, _root=None):
+    """opt_num_chance_points with opt_chance_points all: the stack is run at only that many members
+    of the population being run, picked to fill dec var space, and the rest share. checks:
+      1. in generation 0 the stack is run at the 4 members a space-filling pick gives, each with
+         the full stack, the stacked members' chance values are their own stack quantile and the
+         sharing members get con_a exactly and con_b within the same limits as
+         chance_pareto_first_gen_test (the picks are the same, mean |error| 0.45, largest 1.36)
+      2. with the stack re-evaluated every generation, no more than 4 members get a stack in a
+         generation and no member's stack is ever run twice
+      3. opt_chance_points pareto without opt_num_chance_points runs the stack at 5 members
+    """
+    root = test_root if _root is None else _root
+    name, num, ngen = "chance_all_num_points", 4, 3
+    r = _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
+                          extra_options={"opt_chance_points": "all", "opt_num_chance_points": num,
+                                         "opt_recalc_chance_every": 1})
+    m_d = os.path.join(root, name + "_master")
+    seen = set()
+    for gen in range(ngen + 1):
+        stacked = _pareto_stacked_members(m_d, name, gen)
+        print("generation", gen, "stacked", stacked)
+        assert 0 < len(stacked) <= num, "generation {0}: {1} members stacked, opt_num_chance_points is {2}".format(gen, len(stacked), num)
+        assert all(n == len(r["u_stack"]) for n in stacked.values()), "generation {0}: not every stacked member has a full stack".format(gen)
+        again = seen.intersection(stacked.keys())
+        assert len(again) == 0, "generation {0}: stack run again for {1}".format(gen, sorted(again))
+        if gen == 0:
+            expected = _pareto_space_fill(r["dv0"], r["dvs"], r["bounds"], num)
+            assert sorted(stacked.keys()) == sorted(expected), "stack run at {0}, expected {1}".format(
+                sorted(stacked.keys()), sorted(expected))
+            stacked_err, a_err, b_err = _pareto_gen0_errors(r, list(stacked.keys()))
+            print("stacked largest error {0:.3e}, sharing con_a largest {1:.3e}, con_b mean {2:.3f} largest {3:.3f}".format(
+                stacked_err, a_err.max(), b_err.mean(), b_err.max()))
+            assert stacked_err < 1.0e-6, "stacked members don't match their own stack quantile"
+            assert a_err.max() < 1.0e-6, "sharing members don't get con_a exactly (largest error {0:.3f})".format(a_err.max())
+            assert b_err.mean() < 0.7, "con_b: mean |error| {0:.3f} over the sharing members".format(b_err.mean())
+            assert b_err.max() < 2.0, "con_b: largest |error| {0:.3f} over the sharing members".format(b_err.max())
+        seen.update(stacked.keys())
+    name = "chance_pareto_default_num"
+    r = _chance_share_run(name, _exe_path=_exe_path, _port=_port, _root=_root,
+                          extra_options={"opt_chance_points": "pareto"})
+    stacked = _pareto_stacked_members(os.path.join(root, name + "_master"), name, 0)
+    assert len(stacked) == 5, "pareto without opt_num_chance_points stacked {0} members, expected 5".format(len(stacked))
+
+
+def chance_num_points_file_test(_exe_path=None, _port=None, _root=None):
+    """opt_num_chance_points as a file of generation and number of members, with the stack
+    re-evaluated every generation. the file lists generation 0 (2 members) and generation 2 (100
+    members, more than the population of 10). checks:
+      1. generation 1 isn't listed so it uses the generation 0 number, and generation 3 uses the
+         generation 2 number
+      2. with opt_chance_points all, generations 2 and 3 run the stack at all 10 new members
+      3. with opt_chance_points pareto, generation 2 runs the stack at more than 2 members, and
+         every member of the final population has a stack unless it was made in the last
+         generation (the stack runs go out with the new members, before they are selected)
+      4. no member's stack is ever run twice
+    """
+    root = test_root if _root is None else _root
+    ngen = 3
+    for cp in ["all", "pareto"]:
+        name = "chance_num_points_file_{0}".format(cp)
+        r = _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
+                              extra_options={"opt_chance_points": cp, "opt_num_chance_points": "num_points.dat",
+                                             "opt_recalc_chance_every": 1},
+                              extra_files={"num_points.dat": "# generation, number of members\n0 2\n2 100\n"})
+        m_d = os.path.join(root, name + "_master")
+        seen = set()
+        for gen in range(ngen + 1):
+            stacked = _pareto_stacked_members(m_d, name, gen)
+            print(cp, "generation", gen, "stacked", stacked)
+            assert all(n == len(r["u_stack"]) for n in stacked.values()), "{0} generation {1}: not every stacked member has a full stack".format(cp, gen)
+            again = seen.intersection(stacked.keys())
+            assert len(again) == 0, "{0} generation {1}: stack run again for {2}".format(cp, gen, sorted(again))
+            seen.update(stacked.keys())
+            if gen < 2:
+                assert len(stacked) == 2, "{0} generation {1}: {2} members stacked, expected 2".format(cp, gen, len(stacked))
+            elif cp == "all":
+                assert len(stacked) == 10, "all generation {0}: {1} members stacked, expected all 10 new members".format(gen, len(stacked))
+            elif gen == 2:
+                assert len(stacked) > 2, "pareto generation 2: only {0} members stacked".format(len(stacked))
+        if cp == "pareto":
+            final = pd.read_csv(os.path.join(m_d, "{0}.{1}.dv_pop.csv".format(name, ngen)), index_col=0)
+            final = set(str(m).lower() for m in final.index)
+            missing = sorted(m for m in final - seen if not m.startswith("gen={0}_".format(ngen)))
+            print("final population", sorted(final), "without a stack", sorted(final - seen))
+            assert len(missing) == 0, "pareto: final population members from before the last generation without a stack: {0}".format(missing)
 
 
 def chance_all_missing_member_test(_exe_path=None, _port=None, _root=None):

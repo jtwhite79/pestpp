@@ -381,6 +381,10 @@ private:
 	//opt_chance_points = pareto: which members get a stack
 	vector<string> get_space_filling_members(ParameterEnsemble& _dp, int num_members);
 	vector<string> get_pareto_chance_members(int num_members);
+	//opt_num_chance_points: generation and number of members to run the stack at
+	map<int, int> num_chance_points_schedule;
+	void initialize_num_chance_points();
+	int get_num_chance_points(int gen);
 	ObservationEnsemble get_chance_shifted_op(ParameterEnsemble& _dp, ObservationEnsemble& _op, string& opt_member);
 
 	void initialize_pso();

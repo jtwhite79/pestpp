@@ -715,9 +715,9 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	{
 		convert_ip(value,opt_stack_size);
 	}
-	else if (key == "OPT_CHANCE_PARETO_CAP")
+	else if (key == "OPT_NUM_CHANCE_POINTS")
 	{
-		convert_ip(value,opt_chance_pareto_cap);
+		opt_num_chance_points = org_value;
 	}
 	else if (key == "OPT_PAR_STACK")
 	{
@@ -2232,7 +2232,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "opt_skip_final: " << opt_skip_final << endl;
 	os << "opt_std_weights: " << opt_std_weights << endl;
 	os << "opt_stack_size: " << opt_stack_size << endl;
-	os << "opt_chance_pareto_cap: " << opt_chance_pareto_cap << endl;
+	os << "opt_num_chance_points: " << opt_num_chance_points << endl;
 	os << "opt_par_stack: " << opt_par_stack << endl;
 	os << "opt_obs_stack: " << opt_obs_stack << endl;
 	os << "opt_decision_variable_groups: ";
@@ -2547,7 +2547,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_include_bnd_pi(true);
 	set_hotstart_resfile(string());
 	set_opt_stack_size(0);
-	set_opt_chance_pareto_cap(5);
+	set_opt_num_chance_points("");
 	set_opt_par_stack("");
 	set_opt_obs_stack("");
 	set_opt_chance_points("SINGLE");

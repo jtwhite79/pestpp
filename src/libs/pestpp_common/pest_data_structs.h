@@ -397,8 +397,8 @@ public:
 	void set_opt_std_weights(bool _opt_std_weights) { opt_std_weights = _opt_std_weights; }
 	int get_opt_stack_size()const { return opt_stack_size; }
 	void set_opt_stack_size(int _size) { opt_stack_size = _size; }
-	int get_opt_chance_pareto_cap()const { return opt_chance_pareto_cap; }
-	void set_opt_chance_pareto_cap(int _cap) { opt_chance_pareto_cap = _cap; }
+	string get_opt_num_chance_points()const { return opt_num_chance_points; }
+	void set_opt_num_chance_points(string _num) { opt_num_chance_points = _num; }
 	string get_opt_par_stack()const { return opt_par_stack; }
 	void set_opt_par_stack(string _stack) { opt_par_stack = _stack; }
 	string get_opt_obs_stack()const { return opt_obs_stack; }
@@ -975,7 +975,7 @@ private:
 	bool opt_include_bnd_pi;
 	bool opt_std_weights;
 	int opt_stack_size;
-	int opt_chance_pareto_cap;
+	string opt_num_chance_points;
 	string opt_par_stack;
 	string opt_obs_stack;
 	string opt_chance_points;

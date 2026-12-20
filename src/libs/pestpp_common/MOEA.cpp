@@ -2579,13 +2579,36 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		}
 		else if (chancepoints == chancePoints::ALL)
 		{
-			constraints.add_runs(iter, _dp, obs, run_mgr_ptr);
+			int num = get_num_chance_points(iter);
+			if ((num > 0) && (num < _dp.shape().first))
+			{
+				//the stack is only run at opt_num_chance_points members of the population being run,
+				//picked to fill the dec var space. everyone else shares those stacks.  these members
+				//are all new, so no stack is run twice
+				vector<string> picked = get_space_filling_members(_dp, num);
+				ss.str("");
+				ss << "'opt_chance_points' = ALL with 'opt_num_chance_points' = " << num << ", running the stack at " << picked.size() << " members:";
+				for (auto& p : picked)
+					ss << " " << p;
+				message(1, ss.str());
+				ParameterEnsemble stack_dp = _dp;
+				stack_dp.keep_rows(picked);
+				stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr);
+			}
+			else
+			{
+				constraints.add_runs(iter, _dp, obs, run_mgr_ptr);
+			}
 		}
 		else if (chancepoints == chancePoints::PARETO)
 		{
-			//the stack is only run at up to opt_chance_pareto_cap members, everyone else shares
+			//the stack is only run at up to opt_num_chance_points members, everyone else shares
 			//those stacks.  a member that already has a stack isn't run again
-			int cap = pest_scenario.get_pestpp_options().get_opt_chance_pareto_cap();
+			//if opt_num_chance_points isn't set, 5 members are used
+			int cap = get_num_chance_points(iter);
+			if (cap < 1)
+				cap = 5;
 			vector<string> picked;
 			ParameterEnsemble stack_dp(&pest_scenario, &rand_gen);
 			if (iter == 0)
@@ -2635,6 +2658,92 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		}
 
 	}
+}
+
+/**
+ * @brief read opt_num_chance_points: either a single number, used for every generation, or the
+ * name of a file with two columns, generation and the number of members to run the stack at.
+ */
+void MOEA::initialize_num_chance_points()
+{
+	num_chance_points_schedule.clear();
+	string arg = pest_scenario.get_pestpp_options().get_opt_num_chance_points();
+	if (arg.size() == 0)
+		return;
+	stringstream ss;
+	int gen, num;
+	if (arg.find_first_not_of("+-0123456789") == string::npos)
+	{
+		try
+		{
+			num = stoi(arg);
+		}
+		catch (...)
+		{
+			throw_moea_error("error casting 'opt_num_chance_points' value '" + arg + "' to an integer");
+		}
+		if (num < 0)
+			throw_moea_error("'opt_num_chance_points' can't be negative");
+		num_chance_points_schedule[0] = num;
+		ss << "'opt_num_chance_points' = " << num << " for every generation";
+		message(1, ss.str());
+		return;
+	}
+	ifstream in(arg);
+	if (!in.good())
+		throw_moea_error("error opening 'opt_num_chance_points' file '" + arg + "'");
+	message(1, "reading 'opt_num_chance_points' from file '" + arg + "'");
+	string line;
+	vector<string> tokens;
+	int lcount = 0;
+	while (getline(in, line))
+	{
+		lcount++;
+		tokens.clear();
+		pest_utils::tokenize(pest_utils::strip_cp(line), tokens, "\t ,");
+		if ((tokens.size() == 0) || (tokens[0].substr(0, 1) == "#"))
+			continue;
+		ss.str("");
+		ss << "'opt_num_chance_points' file '" << arg << "' line " << lcount << ": ";
+		if (tokens.size() < 2)
+			throw_moea_error(ss.str() + "needs two entries, generation and number of members");
+		try
+		{
+			gen = stoi(tokens[0]);
+			num = stoi(tokens[1]);
+		}
+		catch (...)
+		{
+			throw_moea_error(ss.str() + "error casting '" + tokens[0] + "' and '" + tokens[1] + "' to integers");
+		}
+		if ((gen < 0) || (num < 0))
+			throw_moea_error(ss.str() + "generation and number of members can't be negative");
+		num_chance_points_schedule[gen] = num;
+	}
+	in.close();
+	if (num_chance_points_schedule.size() == 0)
+		throw_moea_error("no entries found in 'opt_num_chance_points' file '" + arg + "'");
+	ss.str("");
+	ss << "'opt_num_chance_points' (generation:number of members, a generation that isn't listed uses the last one listed before it):";
+	for (auto& item : num_chance_points_schedule)
+		ss << " " << item.first << ":" << item.second;
+	message(1, ss.str());
+}
+
+/**
+ * @brief the number of members to run the stack at in a generation: the opt_num_chance_points
+ * entry for the last listed generation at or before this one. 0 means it isn't set.
+ */
+int MOEA::get_num_chance_points(int gen)
+{
+	int num = 0;
+	for (auto& item : num_chance_points_schedule)
+	{
+		if (item.first > gen)
+			break;
+		num = item.second;
+	}
+	return num;
 }
 
 /**
@@ -3210,7 +3319,11 @@ int MOEA::initialize_prepare()
 	{
 		//evaluate the chance constraints at every individual, very costly, but most robust
 		chancepoints = chancePoints::ALL;
-		message(1, "'opt_chance_points' = ALL, evaluating chance at all population members");
+		initialize_num_chance_points();
+		if (num_chance_points_schedule.size() > 0)
+			message(1, "'opt_chance_points' = ALL, evaluating chance at the number of population members in 'opt_num_chance_points'");
+		else
+			message(1, "'opt_chance_points' = ALL, evaluating chance at all population members");
 	}
 	
 	else if (chance_points == "SINGLE")
@@ -3224,11 +3337,11 @@ int MOEA::initialize_prepare()
 	{
 		//evaluate the chance constraints at a few members along the pareto front, everyone else shares
 		chancepoints = chancePoints::PARETO;
-		if (ppo->get_opt_chance_pareto_cap() < 1)
-			throw_moea_error("'opt_chance_pareto_cap' must be at least 1");
-		ss.str("");
-		ss << "'opt_chance_points' = PARETO, evaluating chance at up to " << ppo->get_opt_chance_pareto_cap() << " population members";
-		message(1, ss.str());
+		initialize_num_chance_points();
+		if (num_chance_points_schedule.size() > 0)
+			message(1, "'opt_chance_points' = PARETO, evaluating chance at up to the number of population members in 'opt_num_chance_points'");
+		else
+			message(1, "'opt_chance_points' = PARETO, evaluating chance at up to 5 population members");
 	}
 	else
 	{
