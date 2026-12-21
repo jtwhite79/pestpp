@@ -397,6 +397,10 @@ public:
 	void set_opt_std_weights(bool _opt_std_weights) { opt_std_weights = _opt_std_weights; }
 	int get_opt_stack_size()const { return opt_stack_size; }
 	void set_opt_stack_size(int _size) { opt_stack_size = _size; }
+	//opt_stack_size can also be the name of a file of generation and stack size (pestpp-mou)
+	string get_opt_stack_size_file()const { return opt_stack_size_file; }
+	void set_opt_stack_size_file(string _file) { opt_stack_size_file = _file; }
+	void set_opt_stack_size_from_arg(const string& org_value);
 	string get_opt_num_chance_points()const { return opt_num_chance_points; }
 	void set_opt_num_chance_points(string _num) { opt_num_chance_points = _num; }
 	string get_opt_par_stack()const { return opt_par_stack; }
@@ -975,6 +979,7 @@ private:
 	bool opt_include_bnd_pi;
 	bool opt_std_weights;
 	int opt_stack_size;
+	string opt_stack_size_file;
 	string opt_num_chance_points;
 	string opt_par_stack;
 	string opt_obs_stack;

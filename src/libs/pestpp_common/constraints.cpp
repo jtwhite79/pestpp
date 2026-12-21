@@ -602,6 +602,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 			f_rec << endl << "  ---  note: resetting risk value of " << raw_risk << " to a practical value of " << 0.001 << endl << endl;
 
         initialize_chance_schedule(f_rec);
+        initialize_stack_size_schedule(f_rec);
 		//if the std weight options was selected, use it - it overrides all other options
 		if (get_std_weights())
 		{
@@ -2920,6 +2921,76 @@ bool Constraints::should_update_chance(int iter)
  *
  * @param frec Description.
  */
+void Constraints::initialize_stack_size_schedule(ofstream& frec)
+{
+	//opt_stack_size can be the name of a file with two columns, generation and stack size.  the
+	//largest size in the file is the full stack that gets loaded or drawn.  a generation with a
+	//smaller size uses the first rows of the full stack, so the realizations are common
+	stack_size_schedule.clear();
+	string fname = pest_scenario.get_pestpp_options().get_opt_stack_size_file();
+	if (fname.size() == 0)
+		return;
+	stringstream ss;
+	ss << "...reading opt_stack_size (generation and stack size) from file '" << fname << "' " << endl;
+	frec << ss.str();
+	cout << ss.str();
+	ifstream in(fname);
+	if (!in.good())
+		throw_constraints_error("error opening opt_stack_size file '" + fname + "'");
+	string line;
+	vector<string> tokens;
+	int lcount = 0, gen, size, max_size = 0;
+	while (getline(in, line))
+	{
+		lcount++;
+		tokens.clear();
+		pest_utils::tokenize(pest_utils::strip_cp(line), tokens, "\t ,");
+		if ((tokens.size() == 0) || (tokens[0].substr(0, 1) == "#"))
+			continue;
+		ss.str("");
+		ss << "opt_stack_size file '" << fname << "' line " << lcount << ": ";
+		if (tokens.size() < 2)
+			throw_constraints_error(ss.str() + "needs two entries, generation and stack size");
+		try
+		{
+			gen = stoi(tokens[0]);
+			size = stoi(tokens[1]);
+		}
+		catch (...)
+		{
+			throw_constraints_error(ss.str() + "error casting '" + tokens[0] + "' and '" + tokens[1] + "' to integers");
+		}
+		if (gen < 0)
+			throw_constraints_error(ss.str() + "generation can't be negative");
+		if (size < MIN_STACK_REALS)
+			throw_constraints_error(ss.str() + "stack size must be at least " + to_string(MIN_STACK_REALS));
+		stack_size_schedule[gen] = size;
+		max_size = max(max_size, size);
+	}
+	in.close();
+	if (stack_size_schedule.size() == 0)
+		throw_constraints_error("no entries found in opt_stack_size file '" + fname + "'");
+	stack_size = max_size;
+	frec << "...opt_stack_size (generation:stack size, a generation that isn't listed uses the last one listed before it, or the full stack of " << max_size << "):";
+	for (auto& item : stack_size_schedule)
+		frec << " " << item.first << ":" << item.second;
+	frec << endl;
+}
+
+int Constraints::get_scheduled_stack_size(int iter)
+{
+	//the stack size for a generation: the entry for the last listed generation at or before
+	//this one, or the full stack
+	int size = stack_size;
+	for (auto& item : stack_size_schedule)
+	{
+		if (item.first > iter)
+			break;
+		size = item.second;
+	}
+	return size;
+}
+
 void Constraints::initialize_chance_schedule(ofstream& frec)
 {
     stringstream ss;
@@ -3771,6 +3842,8 @@ void Constraints::add_runs(int iter, Parameters& current_pars, Observations& cur
 	*/
 	if (!get_use_chance())
 		return;
+	if (stack_size_schedule.size() > 0)
+		throw_constraints_error("opt_stack_size as a file is only supported in pestpp-mou with opt_chance_points 'all' or 'pareto'");
 	//for fosm, we need to queue up parameter perturbation runs, centered at the current dec var values
 	if (get_use_fosm())
 	{
@@ -3823,6 +3896,24 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 		throw_constraints_error("add_runs() error: FOSM-based chance constraints not supported for ensemble/population-based algorithms");
 	}
 	keep_existing_stacks = _keep_existing_stacks;
+	if (stack_size_schedule.size() > 0)
+	{
+		//use the first rows of the full stack for this generation
+		if (full_stack_pe.shape().first == 0)
+			full_stack_pe = stack_pe;
+		vector<string> full_names = full_stack_pe.get_real_names();
+		int n = min(get_scheduled_stack_size(iter), (int)full_names.size());
+		stack_pe = full_stack_pe;
+		if (n < full_names.size())
+		{
+			vector<int> drop_rows;
+			for (int i = n; i < full_names.size(); i++)
+				drop_rows.push_back(i);
+			stack_pe.drop_rows(drop_rows);
+		}
+		file_mgr_ptr->rec_ofstream() << "...opt_stack_size for generation " << iter << ": using the first " << stack_pe.shape().first << " of " << full_names.size() << " stack realizations" << endl;
+		cout << "...opt_stack_size for generation " << iter << ": using the first " << stack_pe.shape().first << " of " << full_names.size() << " stack realizations" << endl;
+	}
 	population_stack_pe_run_map.clear();
 	if (!keep_existing_stacks)
 	{

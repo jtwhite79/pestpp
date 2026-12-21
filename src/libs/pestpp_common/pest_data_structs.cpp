@@ -373,6 +373,22 @@ map<string,PestppOptions::ARG_STATUS> PestppOptions::parse_plusplus_line(const s
 	return arg_map;
 }
 
+void PestppOptions::set_opt_stack_size_from_arg(const string& org_value)
+{
+	//a number is the stack size.  anything else is the name of a file of generation and stack size
+	string v = pest_utils::strip_cp(org_value);
+	if ((v.size() > 0) && (v.find_first_not_of("+-0123456789") == string::npos))
+	{
+		convert_ip(v, opt_stack_size);
+		opt_stack_size_file = "";
+	}
+	else
+	{
+		opt_stack_size = 0;
+		opt_stack_size_file = v;
+	}
+}
+
 PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, const string org_value)
 {
 	upper_ip(key);
@@ -713,7 +729,7 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 
 	else if (key == "OPT_STACK_SIZE")
 	{
-		convert_ip(value,opt_stack_size);
+		set_opt_stack_size_from_arg(org_value);
 	}
 	else if (key == "OPT_NUM_CHANCE_POINTS")
 	{
@@ -2231,7 +2247,10 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "opt_coin_log: " << opt_coin_log << endl;
 	os << "opt_skip_final: " << opt_skip_final << endl;
 	os << "opt_std_weights: " << opt_std_weights << endl;
-	os << "opt_stack_size: " << opt_stack_size << endl;
+	if (opt_stack_size_file.size() > 0)
+		os << "opt_stack_size: " << opt_stack_size_file << endl;
+	else
+		os << "opt_stack_size: " << opt_stack_size << endl;
 	os << "opt_num_chance_points: " << opt_num_chance_points << endl;
 	os << "opt_par_stack: " << opt_par_stack << endl;
 	os << "opt_obs_stack: " << opt_obs_stack << endl;
@@ -2547,6 +2566,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_include_bnd_pi(true);
 	set_hotstart_resfile(string());
 	set_opt_stack_size(0);
+	set_opt_stack_size_file("");
 	set_opt_num_chance_points("");
 	set_opt_par_stack("");
 	set_opt_obs_stack("");

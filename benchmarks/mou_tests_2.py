@@ -3216,6 +3216,52 @@ def chance_num_points_file_test(_exe_path=None, _port=None, _root=None):
             assert len(missing) == 0, "pareto: final population members from before the last generation without a stack: {0}".format(missing)
 
 
+def chance_stack_size_file_test(_exe_path=None, _port=None, _root=None):
+    """opt_stack_size as a file of generation and stack size, with the stack run at 3 members and
+    re-evaluated every generation. the file lists generation 0 (5 realizations) and generation 2
+    (20, the full stack). checks, for opt_chance_points all and pareto:
+      1. generations 0 and 1 (1 isn't listed, so it uses the generation 0 size) run the first 5
+         realizations of the stack at each stacked member, and generations 2 and 3 run all 20
+      2. no member's stack is ever run twice, so a member stacked early keeps its 5
+      3. in generation 0 a stacked member's chance value is the quantile of its own 5 stack runs
+    """
+    root = test_root if _root is None else _root
+    ngen, small = 3, 5
+    for cp in ["all", "pareto"]:
+        name = "chance_stack_size_file_{0}".format(cp)
+        r = _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
+                              extra_options={"opt_chance_points": cp, "opt_num_chance_points": 3,
+                                             "opt_stack_size": "stack_size.dat", "opt_recalc_chance_every": 1},
+                              extra_files={"stack_size.dat": "# generation, stack size\n0 {0}\n2 20\n".format(small)})
+        m_d = os.path.join(root, name + "_master")
+        nfull = len(r["u_stack"])
+        seen = set()
+        for gen in range(ngen + 1):
+            idx = pd.read_csv(os.path.join(m_d, "{0}.{1}.nested.obs_stack.csv".format(name, gen)), index_col=0).index.map(str).str.lower()
+            stacked = {}
+            for i in idx:
+                stacked.setdefault(i.split("||")[1], []).append(i.split("||")[0])
+            print(cp, "generation", gen, "stacked", dict((k, len(v)) for k, v in stacked.items()))
+            assert 0 < len(stacked) <= 3, "{0} generation {1}: {2} members stacked".format(cp, gen, len(stacked))
+            expected = ["stack_{0}".format(i) for i in range(small if gen < 2 else nfull)]
+            for member, reals in stacked.items():
+                assert sorted(reals) == sorted(expected), "{0} generation {1}: member {2} ran stack realizations {3}, expected {4}".format(
+                    cp, gen, member, sorted(reals), sorted(expected))
+            again = seen.intersection(stacked.keys())
+            assert len(again) == 0, "{0} generation {1}: stack run again for {2}".format(cp, gen, sorted(again))
+            seen.update(stacked.keys())
+            if gen == 0:
+                # the quantile of the member's own first 5 stack runs
+                qidx = (small - 1) - min(int(r["risk"] * small), small - 1)
+                for member in stacked.keys():
+                    q, big = r["dv0"].loc[member, "q"], r["dv0"].loc[member, "big"]
+                    for con in r["cons"]:
+                        own = np.sort(_share_con_mean(con, q, big) + _share_con_spread(con, q) * r["u_stack"][:small])[qidx]
+                        d = abs(r["op0"].loc[member, con] - own)
+                        assert d < 1.0e-6, "{0}: member {1} {2} is {3}, its own stack of {4} gives {5}".format(
+                            cp, member, con, r["op0"].loc[member, con], small, own)
+
+
 def chance_all_missing_member_test(_exe_path=None, _port=None, _root=None):
     """with opt_chance_points all, members that aren't in the current stack share the stacks of
     nearby stacked members. checks those shared chance values against each member's own stack

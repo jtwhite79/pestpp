@@ -163,7 +163,7 @@ public:
 	{
 		if (get_use_robust()) return false;
 		const PestppOptions& o = pest_scenario.get_pestpp_options();
-		bool has_stacks = (o.get_opt_stack_size() > 0) || (!o.get_opt_par_stack().empty()) || (!o.get_opt_obs_stack().empty());
+		bool has_stacks = (o.get_opt_stack_size() > 0) || (!o.get_opt_stack_size_file().empty()) || (!o.get_opt_par_stack().empty()) || (!o.get_opt_obs_stack().empty());
 		return !((!get_std_weights()) && has_stacks);
 	}
 
@@ -242,6 +242,9 @@ private:
 	bool keep_existing_stacks;   // set by add_runs(): dont clear the member stacks when the new ones are processed
 	double dbl_max;
     map<int,bool> chance_schedule;
+	//opt_stack_size as a file: generation and stack size.  full_stack_pe is the whole stack
+	map<int, int> stack_size_schedule;
+	ParameterEnsemble full_stack_pe;
 
 
 	Covariance obscov;
@@ -334,6 +337,8 @@ private:
     void augment_constraint_mat_with_pi(Mat& mat, vector<string>& pi_names);
 
     void initialize_chance_schedule(ofstream& frec);
+	void initialize_stack_size_schedule(ofstream& frec);
+	int get_scheduled_stack_size(int iter);
 
 	pair<Eigen::MatrixXd, Eigen::VectorXd> compute_constraint_aware_covariance(ParameterEnsemble& dv, ObservationEnsemble& oe,	const vector<string>& working_set_constraints, const Eigen::MatrixXd& objective_cov);
 	Eigen::VectorXd compute_constraint_weights(ObservationEnsemble& oe, const vector<string>& working_set_constraints, int n_reals);
