@@ -2579,6 +2579,15 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		}
 		else if (chancepoints == chancePoints::ALL)
 		{
+			//mou_cumulative_stack: the stacks from earlier generations are kept, so members that
+			//dont get a stack of their own can share any stack that has been run so far
+			bool cumulative = pest_scenario.get_pestpp_options().get_mou_cumulative_stack();
+			if (cumulative)
+			{
+				ss.str("");
+				ss << "'mou_cumulative_stack': holding " << constraints.get_stacked_member_names().size() << " stacks from earlier generations";
+				message(1, ss.str());
+			}
 			int num = get_num_chance_points(iter);
 			if ((num > 0) && (num < _dp.shape().first))
 			{
@@ -2594,11 +2603,11 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 				ParameterEnsemble stack_dp = _dp;
 				stack_dp.keep_rows(picked);
 				stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
-				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr);
+				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, cumulative);
 			}
 			else
 			{
-				constraints.add_runs(iter, _dp, obs, run_mgr_ptr);
+				constraints.add_runs(iter, _dp, obs, run_mgr_ptr, cumulative);
 			}
 		}
 		else if (chancepoints == chancePoints::PARETO)
@@ -2619,9 +2628,19 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 			}
 			else
 			{
-				//the stacks of members that have left the population aren't kept
-				vector<string> pnames = dp.get_real_names();
-				constraints.keep_only_member_stacks(set<string>(pnames.begin(), pnames.end()));
+				//the stacks of members that have left the population aren't kept, unless
+				//mou_cumulative_stack is on
+				if (pest_scenario.get_pestpp_options().get_mou_cumulative_stack())
+				{
+					ss.str("");
+					ss << "'mou_cumulative_stack': holding " << constraints.get_stacked_member_names().size() << " stacks from earlier generations";
+					message(1, ss.str());
+				}
+				else
+				{
+					vector<string> pnames = dp.get_real_names();
+					constraints.keep_only_member_stacks(set<string>(pnames.begin(), pnames.end()));
+				}
 				picked = get_pareto_chance_members(cap);
 				stack_dp = dp;
 			}
@@ -2646,7 +2665,7 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 					{
 						vec = op_unshifted.get_real_vector(p);
 						sim.update_without_clear(onames, vec);
-						constraints.set_stack_member_sim(p, sim);
+						constraints.set_stack_member_sim(p, sim, obs_obj_names);
 					}
 				}
 			}
@@ -3078,7 +3097,114 @@ ObservationEnsemble MOEA::get_chance_shifted_op(ParameterEnsemble& _dp, Observat
  */
 void MOEA::finalize()
 {
+	archive_stack_eval();
+}
 
+/**
+ * @brief mou_archive_stack_eval: after the last generation, run the stack at every archive member
+ * that doesn't have one already, shift every archive member with its own stack and re-sort the
+ * archive.  members that are no longer feasible or nondominated drop out.
+ */
+void MOEA::archive_stack_eval()
+{
+	if (!pest_scenario.get_pestpp_options().get_mou_archive_stack_eval())
+		return;
+	stringstream ss;
+	if ((!constraints.get_use_chance()) || (constraints.get_use_fosm()))
+	{
+		message(1, "'mou_archive_stack_eval' needs stack-based chance constraints, skipping");
+		return;
+	}
+	if (dp_archive.shape().first == 0)
+	{
+		message(1, "'mou_archive_stack_eval': the archive is empty, skipping");
+		return;
+	}
+	vector<string> anames = dp_archive.get_real_names();
+	//only the stacks of archive members are of use now, and a stack that has been run isn't run again
+	constraints.keep_only_member_stacks(set<string>(anames.begin(), anames.end()));
+	vector<string> stacked = constraints.get_stacked_member_names();
+	set<string> sstacked(stacked.begin(), stacked.end());
+	vector<string> need;
+	for (auto& name : anames)
+		if (sstacked.find(name) == sstacked.end())
+			need.push_back(name);
+	ss.str("");
+	ss << "'mou_archive_stack_eval': archive has " << anames.size() << " members, " << stacked.size()
+		<< " already have a stack, running the stack at the other " << need.size();
+	message(0, ss.str());
+
+	run_mgr_ptr->reinitialize();
+	Observations obs = pest_scenario.get_ctl_observations();
+	if (need.size() > 0)
+	{
+		ParameterEnsemble stack_dp = dp_archive;
+		stack_dp.keep_rows(need);
+		stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+		constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, true);
+	}
+	//the archive members' own runs are made again: the archive only holds shifted values
+	ParameterEnsemble adp = dp_archive;
+	ObservationEnsemble aop(&pest_scenario, &rand_gen);
+	aop.reserve(adp.get_real_names(), op_archive.get_var_names());
+	map<string, int> real_run_ids;
+	try
+	{
+		real_run_ids = adp.add_runs(run_mgr_ptr);
+		drive_run_batch(run_mgr_ptr);
+	}
+	catch (const exception& e)
+	{
+		ss.str("");
+		ss << "'mou_archive_stack_eval' error running the archive: " << e.what();
+		throw_moea_error(ss.str());
+	}
+	vector<int> failed = aop.update_from_runs(real_run_ids, run_mgr_ptr, adp.get_real_names());
+	if (failed.size() > 0)
+	{
+		message(1, "'mou_archive_stack_eval': dropping failed archive members: ", (int)failed.size());
+		adp.drop_rows(failed);
+		aop.drop_rows(failed);
+	}
+	if (need.size() > 0)
+	{
+		constraints.process_runs(run_mgr_ptr, iter);
+		constraints.update_chance_offsets();
+	}
+	//a member whose stack didnt survive (too few stack runs came back) cant be checked
+	stacked = constraints.get_stacked_member_names();
+	sstacked = set<string>(stacked.begin(), stacked.end());
+	vector<string> keep;
+	for (auto& name : adp.get_real_names())
+		if (sstacked.find(name) != sstacked.end())
+			keep.push_back(name);
+	if (keep.size() < adp.shape().first)
+	{
+		message(1, "'mou_archive_stack_eval': dropping archive members without a usable stack: ", (int)(adp.shape().first - keep.size()));
+		adp.keep_rows(keep);
+		aop.keep_rows(keep);
+	}
+	if (adp.shape().first == 0)
+	{
+		message(0, "'mou_archive_stack_eval': no archive members could be checked, the archive is left as it was");
+		return;
+	}
+	string opt_member;
+	ObservationEnsemble aop_shifted = get_chance_shifted_op(adp, aop, opt_member);
+	int nbefore = anames.size();
+	DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, aop_shifted, adp, &constraints, prob_pareto, true, ARC_SUM_TAG);
+	adp.keep_rows(dompair.first);
+	aop_shifted.keep_rows(dompair.first);
+	dp_archive = adp;
+	op_archive = aop_shifted;
+	ss.str("");
+	ss << "'mou_archive_stack_eval': " << dp_archive.shape().first << " of " << nbefore
+		<< " archive members remain after each was shifted with its own stack";
+	message(0, ss.str());
+	objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_TRIM_SUM_TAG);
+	dp_archive.reset_org_real_names();
+	op_archive.reset_org_real_names();
+	save_populations(dp_archive, op_archive, "archive", true);
 }
 
 /**
@@ -3332,6 +3458,8 @@ int MOEA::initialize_prepare()
 		//much cheaper, but assumes linear coupling
 		chancepoints = chancePoints::SINGLE;
 		message(1, "'opt_chance_points' = SINGLE, evaluating chance at representative point");
+		if (ppo->get_mou_cumulative_stack())
+			message(1, "'mou_cumulative_stack' is not used with 'opt_chance_points' = SINGLE, ignoring");
 	}
 	else if (chance_points == "PARETO")
 	{

@@ -95,7 +95,7 @@ public:
 	//drop the stacks of members that aren't in member_names
 	void keep_only_member_stacks(const set<string>& member_names);
 	//record a stacked member's own (unshifted) run, for members whose stack is run after they were
-	void set_stack_member_sim(const string& member_name, Observations& sim);
+	void set_stack_member_sim(const string& member_name, Observations& sim, const vector<string>& obs_obj_names);
 
 	//queue up chance related runs at several points in dev var space
 	//void add_runs_at_multiple_points(RunManagerAbstract* run_mgr_ptr, ParameterEnsemble& pe, vector<string> only_reals = vector<string>());
@@ -260,6 +260,8 @@ private:
 	//to place stacked members in constraint/objective space when sharing stacks with members
 	//that aren't in the stack
 	map<string, Observations> stack_member_sim_map;
+	Parameters stack_member_dv_pars(const Parameters& pars);
+	Observations stack_member_out_sim(const Observations& sim, const vector<string>& obs_obj_names);
 	//members whose stacks have runs flagged by check_stack_outliers(), with the names of the flagged
 	//stack runs.  used to warn when those stacks are shared with members that aren't in the stack
 	map<string, set<string>> stack_outlier_members;

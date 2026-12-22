@@ -774,7 +774,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						ctl_pars.update_without_clear(var_names, real);
 						//store in numeric (transformed) space, the same as add_runs() does
 						pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ctl_pars);
-						stack_pe_map[member_name] = ctl_pars;
+						stack_pe_map[member_name] = stack_member_dv_pars(ctl_pars);
 					}
 					//set the stack pe attribute in case the chances need to be recalc'd: one member's
 					//full set of stack rows (they all share the same stack realizations)
@@ -1318,7 +1318,7 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 				sim.update_without_clear(onames, real_vec);
 				//keep this member's own run so members that aren't in the stack can be placed
 				//against it in constraint/objective space
-				stack_member_sim_map[real_name] = sim;
+				stack_member_sim_map[real_name] = stack_member_out_sim(sim, obs_obj_names);
 				sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[real_name], risk_map[real_name],true, false);
                 stack_oe_map[real_name].fill_moment_maps(stack_mean,stack_std);
 				shifted_oe.replace(real_map[real_name], sim_shifted);
@@ -3961,7 +3961,7 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 		_stack_pe_run_map = add_stack_runs(iter, stack_pe, real_pars, current_obs, run_mgr_ptr);
 		population_stack_pe_run_map[real_info.first] = _stack_pe_run_map;
 
-		stack_pe_map[real_info.first] = real_pars;
+		stack_pe_map[real_info.first] = stack_member_dv_pars(real_pars);
 		//TODO: add a flag to decide if saving
 		nested_ptr->middleRows(i * n_stack, n_stack) = *stack_pe.get_eigen_ptr();
 		//save_pe_stack(iter, real_info.first, stack_pe);
@@ -4030,9 +4030,47 @@ void Constraints::keep_only_member_stacks(const set<string>& member_names)
 	}
 }
 
-void Constraints::set_stack_member_sim(const string& member_name, Observations& sim)
+void Constraints::set_stack_member_sim(const string& member_name, Observations& sim, const vector<string>& obs_obj_names)
 {
-	stack_member_sim_map[member_name] = sim;
+	stack_member_sim_map[member_name] = stack_member_out_sim(sim, obs_obj_names);
+}
+
+Parameters Constraints::stack_member_dv_pars(const Parameters& pars)
+{
+	//only the dec var values of a stacked member are used when stacks are shared, so that is
+	//all that is held for each stack - not a copy of every parameter in the control file
+	vector<string> names;
+	vector<double> vals;
+	for (auto& name : dec_var_names)
+	{
+		if (name == RISK_NAME)
+			continue;
+		names.push_back(name);
+		vals.push_back(pars.get_rec(name));
+	}
+	Parameters dv_pars;
+	dv_pars.insert(names, vals);
+	return dv_pars;
+}
+
+Observations Constraints::stack_member_out_sim(const Observations& sim, const vector<string>& obs_obj_names)
+{
+	//only the constraint and objective values of a stacked member's own run are used when stacks
+	//are shared, so that is all that is held for each stack - not every observation
+	vector<string> names = ctl_ord_obs_constraint_names;
+	set<string> s_names(names.begin(), names.end());
+	for (auto& name : obs_obj_names)
+		if (s_names.find(name) == s_names.end())
+		{
+			names.push_back(name);
+			s_names.insert(name);
+		}
+	vector<double> vals;
+	for (auto& name : names)
+		vals.push_back(sim.get_rec(name));
+	Observations out_sim;
+	out_sim.insert(names, vals);
+	return out_sim;
 }
 
 /**

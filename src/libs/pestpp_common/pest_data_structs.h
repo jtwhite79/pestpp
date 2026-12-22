@@ -552,6 +552,10 @@ public:
     void set_mou_simplex_mutation(bool _flag) {mou_simplex_mutation = _flag;}
     bool get_mou_use_multigen() const {return mou_use_multigen;}
     void set_mou_use_multigen(bool _flag) {mou_use_multigen = _flag;}
+    bool get_mou_archive_stack_eval() const {return mou_archive_stack_eval;}
+    void set_mou_archive_stack_eval(bool _flag) {mou_archive_stack_eval = _flag;}
+    bool get_mou_cumulative_stack() const {return mou_cumulative_stack;}
+    void set_mou_cumulative_stack(bool _flag) {mou_cumulative_stack = _flag;}
     bool get_mou_shuffle_fixed_pars() const {return mou_shuffle_fixed_pars;}
     void set_mou_shuffle_fixed_pars(bool _flag) {mou_shuffle_fixed_pars = _flag;}
 	bool get_mou_debug_dv_handling() const { return mou_debug_dv_handling; }
@@ -1059,6 +1063,8 @@ private:
 	vector<double> mou_simplex_factors;
 	bool mou_simplex_mutation;
 	bool mou_use_multigen;
+	bool mou_archive_stack_eval;
+	bool mou_cumulative_stack;
 	bool mou_shuffle_fixed_pars;
 	bool mou_debug_dv_handling;
 

@@ -3262,6 +3262,120 @@ def chance_stack_size_file_test(_exe_path=None, _port=None, _root=None):
                             cp, member, con, r["op0"].loc[member, con], small, own)
 
 
+def chance_archive_stack_eval_test(_exe_path=None, _port=None, _root=None):
+    """mou_archive_stack_eval: after the last generation the stack is run at every archive member
+    that doesn't have one, and the archive is re-sorted with every member shifted by its own
+    stack. checks, for opt_chance_points single, all (3 members) and pareto (3 members):
+      1. the archive check was done
+      2. every member of the final archive has chance values that are the quantile of its own
+         full stack, which can be worked out exactly here
+      3. with all and pareto, no archive member's stack is run in the check if it was already
+         run in the last generation
+    """
+    root = test_root if _root is None else _root
+    ngen = 3
+    for cp in ["single", "all", "pareto"]:
+        name = "chance_archive_eval_{0}".format(cp)
+        opts = {"opt_chance_points": cp, "opt_recalc_chance_every": 1, "mou_archive_stack_eval": True}
+        if cp != "single":
+            opts["opt_num_chance_points"] = 3
+        r = _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root, extra_options=opts)
+        m_d = os.path.join(root, name + "_master")
+        with open(os.path.join(m_d, name + ".rec"), "r") as f:
+            rec = f.read().lower()
+        lines = [l for l in rec.split("\n") if "'mou_archive_stack_eval': archive has" in l]
+        assert len(lines) == 1, "{0}: archive check not found in the rec file".format(cp)
+        print(cp, lines[0].strip())
+        dv = pd.read_csv(os.path.join(m_d, name + ".archive.dv_pop.csv"), index_col=0)
+        op = pd.read_csv(os.path.join(m_d, name + ".archive.obs_pop.csv"), index_col=0)
+        dv.columns, op.columns = dv.columns.str.lower(), op.columns.str.lower()
+        dv.index, op.index = dv.index.map(str).str.lower(), op.index.map(str).str.lower()
+        assert dv.shape[0] > 0 and sorted(dv.index) == sorted(op.index)
+        n = len(r["u_stack"])
+        qidx = (n - 1) - min(int(r["risk"] * n), n - 1)
+        for member in dv.index:
+            q, big = dv.loc[member, "q"], dv.loc[member, "big"]
+            for con in r["cons"]:
+                own = np.sort(_share_con_mean(con, q, big) + _share_con_spread(con, q) * r["u_stack"])[qidx]
+                d = abs(op.loc[member, con] - own)
+                assert d < 1.0e-6, "{0}: archive member {1} {2} is {3}, its own stack gives {4}".format(
+                    cp, member, con, op.loc[member, con], own)
+        if cp != "single":
+            # the last nested stack file holds the last generation's stacks and the check's: a
+            # member is in there once
+            idx = pd.read_csv(os.path.join(m_d, "{0}.{1}.nested.obs_stack.csv".format(name, ngen)), index_col=0).index.map(str).str.lower()
+            assert idx.duplicated().sum() == 0, "{0}: stack run twice for an archive member".format(cp)
+
+
+def _cumulative_stack_info(m_d, name, ngen):
+    """per generation: the members whose stack was run, the number of stacks mou says it was
+    holding from earlier generations (None if it didn't say), and the stacked members that the
+    population_stack_summary file says were shared from"""
+    held = {}
+    gen = None
+    with open(os.path.join(m_d, name + ".rec"), "r") as f:
+        for line in f:
+            low = line.lower()
+            if "queuing chance runs for generation" in low:
+                gen = int(low.split("generation")[1].split()[0])
+            elif "'mou_cumulative_stack': holding" in low:
+                held[gen] = int(low.split("holding")[1].split()[0])
+    info = []
+    for gen in range(ngen + 1):
+        summ = pd.read_csv(os.path.join(m_d, "{0}.{1}.population_stack_summary.csv".format(name, gen)))
+        summ.columns = summ.columns.str.strip().str.lower()
+        info.append({"stacked": _pareto_stacked_members(m_d, name, gen), "held": held.get(gen, None),
+                     "shared_from": set(summ["map_to_member"].map(str).str.lower())})
+    return info
+
+
+def chance_cumulative_stack_test(_exe_path=None, _port=None, _root=None):
+    """mou_cumulative_stack: the stacks from earlier generations are kept so they can still be
+    shared, including the stacks of members that have left the population. checks, for
+    opt_chance_points pareto and all, each with 3 members stacked per generation:
+      1. the number of stacks mou says it holds at each generation is the number run in all the
+         generations before it
+      2. no member's stack is ever run twice
+      3. members only share stacks that have been run so far, and after generation 0 some share
+         a stack from an earlier generation
+      4. with opt_chance_points all and the option off, members only share the stacks of their
+         own generation (so check 3 is from the option)
+    """
+    root = test_root if _root is None else _root
+    num, ngen = 3, 4
+    for cp in ["pareto", "all"]:
+        name = "chance_cumulative_{0}".format(cp)
+        _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
+                          extra_options={"opt_chance_points": cp, "opt_num_chance_points": num,
+                                         "opt_recalc_chance_every": 1, "mou_cumulative_stack": True})
+        info = _cumulative_stack_info(os.path.join(root, name + "_master"), name, ngen)
+        seen = set()
+        n_old = 0
+        for gen, d in enumerate(info):
+            print(cp, "generation", gen, "stacked", sorted(d["stacked"].keys()), "held", d["held"],
+                  "shared from", sorted(d["shared_from"]))
+            if (cp == "all") or (gen > 0):
+                assert d["held"] == len(seen), "{0} generation {1}: mou holds {2} stacks, {3} were run before".format(
+                    cp, gen, d["held"], len(seen))
+            again = seen.intersection(d["stacked"].keys())
+            assert len(again) == 0, "{0} generation {1}: stack run again for {2}".format(cp, gen, sorted(again))
+            old = d["shared_from"].intersection(seen)
+            seen.update(d["stacked"].keys())
+            assert d["shared_from"].issubset(seen), "{0} generation {1}: shared from {2}, which have no stack".format(
+                cp, gen, sorted(d["shared_from"] - seen))
+            n_old += len(old)
+        assert n_old > 0, "{0}: no member shared a stack from an earlier generation".format(cp)
+    name = "chance_cumulative_all_off"
+    _chance_share_run(name, noptmax=ngen, _exe_path=_exe_path, _port=_port, _root=_root,
+                      extra_options={"opt_chance_points": "all", "opt_num_chance_points": num,
+                                     "opt_recalc_chance_every": 1})
+    info = _cumulative_stack_info(os.path.join(root, name + "_master"), name, ngen)
+    for gen, d in enumerate(info):
+        assert d["held"] is None
+        assert d["shared_from"].issubset(d["stacked"].keys()), "option off, generation {0}: shared from {1}, not " \
+            "stacked in this generation".format(gen, sorted(d["shared_from"] - set(d["stacked"].keys())))
+
+
 def chance_all_missing_member_test(_exe_path=None, _port=None, _root=None):
     """with opt_chance_points all, members that aren't in the current stack share the stacks of
     nearby stacked members. checks those shared chance values against each member's own stack

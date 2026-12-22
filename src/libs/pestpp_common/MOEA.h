@@ -210,6 +210,9 @@ public:
 	/// runs the same steps in the same order rather than an approximation of them.
 	void solve_generation();
 	void finalize();
+	//mou_archive_stack_eval: run the stack at every archive member that doesnt have one and
+	//re-sort the archive with each member shifted by its own stack
+	void archive_stack_eval();
 
 	// One generation, as separately callable phases: generate -> run -> evaluate -> report.
 	// iterate_to_solution() is the in-tree composition of exactly these calls.

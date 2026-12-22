@@ -1897,6 +1897,16 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
         mou_use_multigen = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
+    else if (key == "MOU_ARCHIVE_STACK_EVAL")
+    {
+        mou_archive_stack_eval = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "MOU_CUMULATIVE_STACK")
+    {
+        mou_cumulative_stack = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
     else if (key == "MOU_SHUFFLE_FIXED_PARS")
     {
         mou_shuffle_fixed_pars = pest_utils::parse_string_arg_to_bool(value);
@@ -2371,6 +2381,8 @@ os << endl << "...pestpp-swp options:" << endl;
 	}
 	os << "mou_simplex_mutation: " << mou_simplex_mutation << endl;
     os << "mou_use_multigen:" << mou_use_multigen << endl;
+    os << "mou_archive_stack_eval: " << mou_archive_stack_eval << endl;
+    os << "mou_cumulative_stack: " << mou_cumulative_stack << endl;
     os << "mou_shuffle_fixed_pars: " << mou_shuffle_fixed_pars << endl;
 	os << "mou_debug_dv_handling: " << mou_debug_dv_handling << endl;
 
@@ -2645,6 +2657,8 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_simplex_factors(vector<double>{0.5, 0.6, 0.7, 0.8});
     set_mou_simplex_mutation(false);
     set_mou_use_multigen(false);
+    set_mou_archive_stack_eval(false);
+    set_mou_cumulative_stack(false);
     set_mou_shuffle_fixed_pars(false);
 	set_mou_debug_dv_handling(false);
 	
