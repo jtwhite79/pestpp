@@ -6347,6 +6347,125 @@ static void test_startup_report_precision()
     CHK(s.str() == "17244.3 0.0546282", "a number written after the report keeps its digits: " + s.str());
 }
 
+static void test_init_value_bound_rounding()
+{
+    cout << "[control file: an initial value outside a bound by rounding is put on the bound]" << endl;
+    // an initial value and a bound written with a different number of digits can leave the par
+    // just outside its bound. that used to stop the run with "initial value is less than lower
+    // bound". now it is reset to the bound with a warning. a par that is really outside its
+    // bound still stops the run
+    auto write_pst = [](const string& name, const vector<string>& par_lines)
+    {
+        ofstream f(name + ".pst");
+        f << "pcf" << endl
+          << "* control data" << endl
+          << "restart estimation" << endl
+          << par_lines.size() << " 1 1 0 1" << endl
+          << "1 1 single point 1 0 0" << endl
+          << "5.0 2.0 0.3 0.03 10" << endl
+          << "5.0 5.0 0.001" << endl
+          << "0.1" << endl
+          << "1 0.01 3 3 0.01 3" << endl
+          << "0 0 0" << endl
+          << "* parameter groups" << endl
+          << "pg relative 0.01 0.0 switch 2.0 parabolic" << endl
+          << "* parameter data" << endl;
+        for (auto& line : par_lines)
+            f << line << endl;
+        f << "* observation groups" << endl
+          << "g1" << endl
+          << "* observation data" << endl
+          << "o1 1.0 1.0 g1" << endl
+          << "* model command line" << endl
+          << "echo" << endl
+          << "* model input/output" << endl
+          << "x.tpl x.dat" << endl
+          << "y.ins y.dat" << endl;
+    };
+    auto load_and_check = [](const string& name, Pest& p, string& rec_txt)
+    {
+        stringstream cap;
+        streambuf* old = cout.rdbuf(cap.rdbuf());
+        bool threw = false;
+        {
+            FileManager fm(name);
+            ofstream& frec = fm.open_ofile_ext("rec");
+            try
+            {
+                ifstream fin(name + ".pst");
+                p.process_ctl_file(fin, name + ".pst", frec);
+                p.check_inputs(frec);
+            }
+            catch (...)
+            {
+                threw = true;
+            }
+            frec.flush();
+        }
+        cout.rdbuf(old);
+        ifstream fr(name + ".rec");
+        stringstream ss;
+        ss << fr.rdbuf();
+        rec_txt = ss.str();
+        return threw;
+    };
+
+    string name = "selftest_bnd_round";
+    // up: above the upper bound in the 8th digit.  lo: below the lower bound in the 8th digit.
+    // zero: just below a lower bound of zero.  logp: a log par below its lower bound.  in: inside
+    // six: the initial value written with 6 significant digits, the bound with more
+    // six_cut: the same but with the digits cut off, not rounded
+    write_pst(name, {"six none relative 1.23457 0.0 1.234565 pg 1.0 0.0 1",
+                     "six_cut none relative 1.23456 1.234569 5.0 pg 1.0 0.0 1",
+                     "up none relative 5.0000001 -5.0 5.0 pg 1.0 0.0 1",
+                     "lo none relative 0.09999999 0.1 5.0 pg 1.0 0.0 1",
+                     "zero none relative -1.0e-9 0.0 1.0 pg 1.0 0.0 1",
+                     "logp log factor 9.9999999e-5 1.0e-4 1.0 pg 1.0 0.0 1",
+                     "in none relative 0.5 -5.0 5.0 pg 1.0 0.0 1"});
+    {
+        Pest p;
+        string rec;
+        bool threw = load_and_check(name, p, rec);
+        CHK(!threw, "initial values outside a bound by rounding don't stop the run");
+        const Parameters& pars = p.get_ctl_parameters();
+        const ParameterInfo& pinfo = p.get_ctl_parameter_info();
+        CHK(pars.get_rec("UP") == 5.0, "above the upper bound by rounding: reset to the upper bound");
+        CHK(pars.get_rec("SIX") == 1.234565, "an initial value rounded to 6 significant digits: reset to the upper bound");
+        CHK(pars.get_rec("SIX_CUT") == 1.234569, "an initial value cut to 6 significant digits: reset to the lower bound");
+        CHK(pars.get_rec("LO") == 0.1, "below the lower bound by rounding: reset to the lower bound");
+        CHK(pars.get_rec("ZERO") == 0.0, "below a lower bound of zero by rounding: reset to zero");
+        CHK(pars.get_rec("LOGP") == 1.0e-4, "a log par below its lower bound by rounding: reset to the lower bound");
+        CHK(pars.get_rec("IN") == 0.5, "a par inside its bounds is left alone");
+        CHK(pinfo.get_parameter_rec_ptr("UP")->init_value == 5.0, "and the par's stored initial value is reset too");
+        CHK(rec.find("within rounding") != string::npos, "the reset is reported as a warning in the rec file");
+        CHK(rec.find("parameter error") == string::npos, "and nothing is reported as a parameter error");
+    }
+    for (auto& line : vector<string>{"five none relative 1.2346 0.0 1.23455 pg 1.0 0.0 1",
+                                     "up none relative 5.001 -5.0 5.0 pg 1.0 0.0 1",
+                                     "lo none relative 0.0999 0.1 5.0 pg 1.0 0.0 1",
+                                     "zero none relative -1.0e-3 0.0 1.0 pg 1.0 0.0 1"})
+    {
+        write_pst(name, {line, "in none relative 0.5 -5.0 5.0 pg 1.0 0.0 1"});
+        Pest p;
+        string rec;
+        bool threw = load_and_check(name, p, rec);
+        CHK(threw, "an initial value really outside its bound still stops the run: " + line);
+        CHK(rec.find("within rounding") == string::npos, "and it is not reset");
+    }
+    // a fixed par just outside its bound was only ever a warning, and it is not moved
+    write_pst(name, {"fx fixed relative 5.0000001 -5.0 5.0 pg 1.0 0.0 1",
+                     "in none relative 0.5 -5.0 5.0 pg 1.0 0.0 1"});
+    {
+        Pest p;
+        string rec;
+        bool threw = load_and_check(name, p, rec);
+        CHK(!threw, "a fixed par just outside its bound doesn't stop the run");
+        CHK(p.get_ctl_parameters().get_rec("FX") == 5.0000001, "and its value is not changed");
+    }
+    remove((name + ".pst").c_str());
+    remove((name + ".rec").c_str());
+}
+
 // a test that throws should count as a failure that names itself, not take the
 // whole selftest down with it - which is what happened on the windows ci runners,
 // where an uncaught exception is a silent exit 127.  every test goes through here
@@ -16634,6 +16753,7 @@ int main()
     run_test(test_registry_equivalence, "test_registry_equivalence");
     run_test(test_cmdline_version_only, "test_cmdline_version_only");
     run_test(test_startup_report_precision, "test_startup_report_precision");
+    run_test(test_init_value_bound_rounding, "test_init_value_bound_rounding");
     run_test(test_reinflate_restores_startup_weights, "test_reinflate_restores_startup_weights");
     run_test(test_jacobi_scaling, "test_jacobi_scaling");
     run_test(test_irls_reweight, "test_irls_reweight");

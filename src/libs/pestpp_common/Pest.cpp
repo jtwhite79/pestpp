@@ -159,6 +159,17 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 
     ParameterRec::TRAN_TYPE tran;
     stringstream ss;
+	//an adjustable par that starts outside a bound by no more than rounding - the initial value
+	//and the bound written with a different number of digits, say - is put on the bound and
+	//reported as a warning, not as an error that stops the run.  "rounding" is what writing a
+	//number with 6 significant digits can move it by: one in the 6th digit, which is 1.0e-5
+	//of the bound, or of the par's range if the bound is zero
+	double bnd_round_tol = 1.0e-5;
+	auto within_rounding = [bnd_round_tol](const ParameterRec* rec, double bnd)
+	{
+		double scale = (bnd != 0.0) ? abs(bnd) : abs(rec->ubnd - rec->lbnd);
+		return abs(rec->init_value - bnd) <= bnd_round_tol * scale;
+	};
 	for (auto &pname : ctl_ordered_par_names) {
         //double pval = ctl_parameters[pname];
         //double lb = ctl_parameter_info.get_low_bnd(pname);
@@ -206,6 +217,25 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 			else
 			{
 				par_problems.push_back(ss.str());
+			}
+		}
+		if ((adj_par) && (prec->lbnd < prec->ubnd))
+		{
+			double bnd = prec->lbnd;
+			string bnd_tag = "lower";
+			if (prec->init_value > prec->ubnd)
+			{
+				bnd = prec->ubnd;
+				bnd_tag = "upper";
+			}
+			if (((prec->init_value < prec->lbnd) || (prec->init_value > prec->ubnd)) && (within_rounding(prec, bnd)))
+			{
+				ss.str("");
+				ss << pname << ": initial value is outside the " << bnd_tag << " bound by " << abs(prec->init_value - bnd)
+					<< ", which is within rounding, so it is reset to the " << bnd_tag << " bound: " << bnd;
+				par_warnings.push_back(ss.str());
+				ctl_parameter_info.get_parameter_rec_ptr_4_mod(pname)->init_value = bnd;
+				ctl_parameters.update_rec(pname, bnd);
 			}
 		}
 		if (prec->init_value < prec->lbnd)
